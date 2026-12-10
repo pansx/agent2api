@@ -56,6 +56,11 @@ use crate::server::core::upstream::stall;
 
 /// 门控在「看到 `finish_reason`」或「缓冲区达到上限」时结束（见模块头）。
 const HOLD_CAP_BYTES: usize = 32 * 1024;
+// WorkBuddy 有时先发送很多思考帧，最后才发正文或 content_filter。按原始帧
+// 字节计的 32 KiB 在正文出现前就可能用完，因为每个增量都带完整的 SSE 信封。
+const WORKBUDDY_HOLD_CAP_BYTES: usize = 4 * 1024 * 1024;
+const WORKBUDDY_REFUSAL: &str = "Sorry, I can't respond to this question.";
+pub(super) const WORKBUDDY_REFUSAL_ERROR: &str = "WorkBuddy 截断或拒绝了本次答复";
 
 /// 一次预读的产物。
 pub struct HeldHead {
@@ -109,6 +114,12 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 impl HeldHead {
+    /// WorkBuddy 发出的固定拒答可能拆在多帧中，且前面可能有思考内容。
+    pub(super) fn is_workbuddy_refusal(&self) -> bool {
+        let text = String::from_utf8_lossy(&self.buffered);
+        workbuddy_refusal(&text)
+    }
+
     /// 把「预读到的字节 + 剩余流」拼成一条**完整**的下游字节流。
     ///
     /// 预读的字节原样在前（一个字节不丢），剩余流在后 —— 调用方拿到它就与
@@ -133,6 +144,47 @@ impl HeldHead {
     }
 }
 
+pub(super) fn workbuddy_refusal(text: &str) -> bool {
+    #[derive(Default)]
+    struct Choice {
+        content: String,
+        filtered: bool,
+        has_tools: bool,
+    }
+
+    let mut choices = std::collections::BTreeMap::<u64, Choice>::new();
+    let completion = serde_json::from_str::<Value>(text).ok();
+    let frames = completion.into_iter().chain(
+        frame_payloads(text).filter_map(|data| serde_json::from_str::<Value>(data).ok()),
+    );
+    for frame in frames {
+        let Some(items) = frame.get("choices").and_then(Value::as_array) else {
+            continue;
+        };
+        for (position, item) in items.iter().enumerate() {
+            let index = item.get("index").and_then(Value::as_u64).unwrap_or(position as u64);
+            let choice = choices.entry(index).or_default();
+            let message = item.get("delta").or_else(|| item.get("message"));
+            for key in ["content", "refusal"] {
+                if let Some(content) = message.and_then(|value| value.get(key)).and_then(Value::as_str) {
+                    choice.content.push_str(content);
+                }
+            }
+            choice.has_tools |= message.is_some_and(|value| {
+                value.get("tool_calls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty())
+                    || value.get("function_call").is_some_and(Value::is_object)
+            });
+            choice.filtered |= item.get("finish_reason").and_then(Value::as_str) == Some("content_filter");
+        }
+    }
+
+    !choices.is_empty() && choices.values().all(|choice| {
+        let content = choice.content.trim();
+        choice.filtered || (!choice.has_tools && (content == WORKBUDDY_REFUSAL
+            || content.lines().last().is_some_and(|line| line.trim() == WORKBUDDY_REFUSAL)))
+    })
+}
+
 /// 一段（可能不完整的）SSE 文本里的 `data:` 载荷，逐帧交出来（**不解析**，
 /// 交出去的还是文本）。
 ///
@@ -153,6 +205,44 @@ pub(super) fn frame_payloads(text: &str) -> impl Iterator<Item = &str> {
         .filter_map(|line| line.strip_prefix("data:"))
         .map(str::trim)
         .filter(|data| !data.is_empty() && *data != "[DONE]" && data.starts_with('{'))
+}
+
+// Once the head has been sent, fallback would mix two responses. Keep inspecting complete
+// SSE lines and surface a terminal filter as a stream error, without delivering the refusal.
+fn guard_workbuddy_tail(
+    source: BoxStream<'static, Result<Bytes, std::io::Error>>,
+    pending: Vec<u8>,
+) -> BoxStream<'static, Result<Bytes, std::io::Error>> {
+    fn rejects(bytes: &[u8]) -> bool {
+        String::from_utf8_lossy(bytes).lines().any(|line| {
+            (line.contains("content_filter") || line.contains(WORKBUDDY_REFUSAL))
+                && workbuddy_refusal(line)
+        })
+    }
+    futures::stream::try_unfold((source, pending), |(mut source, mut pending)| async move {
+        loop {
+            let (bytes, next) = match source.next().await {
+                Some(Ok(chunk)) => {
+                    pending.extend_from_slice(&chunk);
+                    let Some(last) = pending.iter().rposition(|&b| b == b'\n') else {
+                        if pending.len() > WORKBUDDY_HOLD_CAP_BYTES {
+                            return Err(std::io::Error::other("WorkBuddy SSE line exceeds the inspection limit"));
+                        }
+                        continue;
+                    };
+                    let remainder = pending.split_off(last + 1);
+                    (pending, Some((source, remainder)))
+                }
+                Some(Err(error)) => return Err(error),
+                None if pending.is_empty() => return Ok(None),
+                None => (pending, Some((futures::stream::empty().boxed(), Vec::new()))),
+            };
+            if rejects(&bytes) {
+                return Err(std::io::Error::other(WORKBUDDY_REFUSAL_ERROR));
+            }
+            return Ok(next.map(|state| (Bytes::from(bytes), state)));
+        }
+    }).boxed()
 }
 
 /// 从一段（可能不完整的）SSE 文本里找**第一个**非空 `choices[].finish_reason`。
@@ -184,7 +274,7 @@ pub fn scan_finish_reason(text: &str) -> Option<String> {
 /// 入参是**未消费**的 `reqwest::Response`（调用点在本函数之后不再需要它）：
 /// 状态码与响应头在这里取出，字节流被包上进空闲守卫（与 `ForwardStream::new`
 /// 同一件事，只是提前到这里 —— 预读期间上游卡住也不能把请求挂死）。
-pub async fn hold_head(response: reqwest::Response) -> HeldHead {
+pub async fn hold_head(response: reqwest::Response, workbuddy: bool) -> HeldHead {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     // 与 `ForwardStream::new` / 聚合器同款：reqwest 错误就地描述成文案折进 io::Error
@@ -193,28 +283,60 @@ pub async fn hold_head(response: reqwest::Response) -> HeldHead {
             std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
         })
     });
-    let mut source = stall::idle_guard(
+    let source = stall::idle_guard(
         Box::pin(inner),
         Duration::from_millis(config::timeout_settings().stream_idle_ms()),
     );
+    hold_stream(status, headers, source, workbuddy).await
+}
+
+pub(super) async fn hold_workbuddy_stream(
+    status: u16,
+    source: BoxStream<'static, Result<Bytes, std::io::Error>>,
+) -> HeldHead {
+    hold_stream(status, HeaderMap::new(), source, true).await
+}
+
+async fn hold_stream(
+    status: u16,
+    headers: HeaderMap,
+    mut source: BoxStream<'static, Result<Bytes, std::io::Error>>,
+    workbuddy: bool,
+) -> HeldHead {
     let mut buffered: Vec<u8> = Vec::new();
-    let mut text = String::new();
     let mut finish_reason: Option<String> = None;
+    let mut scanned = 0;
+    let cap = if workbuddy { WORKBUDDY_HOLD_CAP_BYTES } else { HOLD_CAP_BYTES };
     loop {
-        // 先看已缓冲的字节里有没有终帧（一次读可能带来好几帧）
-        if let Some(reason) = scan_finish_reason(&text) {
-            finish_reason = Some(reason);
-            break;
+        // 只检查新增的完整行。长思考流有很多很小的分片，反复扫描整个缓冲会
+        // 随帧数平方增长。SSE 的完整 JSON 数据行可以独立解析（也兼容 CRLF）。
+        let unscanned = &buffered[scanned..];
+        if let Some(newline) = unscanned.iter().rposition(|&byte| byte == b'\n') {
+            let text = String::from_utf8_lossy(&unscanned[..=newline]);
+            finish_reason = scan_finish_reason(&text);
+            if finish_reason.is_some() || text.lines().any(|line| {
+                line.strip_prefix("data:").is_some_and(|data| data.trim() == "[DONE]")
+            }) {
+                break;
+            }
+            scanned += newline + 1;
         }
-        if buffered.len() >= HOLD_CAP_BYTES {
+        if buffered.len() >= cap {
+            if workbuddy {
+                let pending = buffered.split_off(scanned);
+                source = guard_workbuddy_tail(source, pending);
+            }
             break;
         }
         match source.next().await {
-            // 流结束 / 传输错误 / 空闲超时：拿不到结论 ⇒ 放行（fail-open，见模块头）
-            None | Some(Err(_)) => break,
+            None => break,
+            // 预读遇到传输错误时，放行后仍把错误交给原来的下游处理。
+            Some(Err(error)) => {
+                source = futures::stream::once(async move { Err(error) }).chain(source).boxed();
+                break;
+            }
             Some(Ok(chunk)) => {
                 buffered.extend_from_slice(&chunk);
-                text.push_str(&String::from_utf8_lossy(&chunk));
             }
         }
     }
@@ -279,5 +401,70 @@ mod tests {
             scan_finish_reason("data: {\"choices\":[],\"usage\":{\"completion_tokens\":1}}\n\n")
         );
         let _ = json!({});
+    }
+
+    #[test]
+    fn recognizes_workbuddy_content_filter_refusal_after_reasoning() {
+        let text = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"分析\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Sorry, I can't\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" respond to this question.\"},\"finish_reason\":\"content_filter\"}]}\n\n",
+        );
+        assert!(workbuddy_refusal(text));
+    }
+
+    #[test]
+    fn does_not_treat_a_normal_answer_as_workbuddy_refusal() {
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"Example: Sorry, I can't respond to this question.\"},\"finish_reason\":\"stop\"}]}\n\n";
+        assert!(!workbuddy_refusal(text));
+    }
+
+    #[test]
+    fn recognizes_workbuddy_terminal_filter_after_long_reasoning_without_visible_text() {
+        let frame = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"analysis\"},\"finish_reason\":null}]}\n\n";
+        let mut text = frame.repeat(HOLD_CAP_BYTES / frame.len() + 1);
+        assert!(!workbuddy_refusal(&text));
+        text.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\r\n\r\n");
+        assert!(text.len() < WORKBUDDY_HOLD_CAP_BYTES);
+        assert!(workbuddy_refusal(&text));
+    }
+
+    #[tokio::test]
+    async fn catches_filter_after_tools_and_long_reasoning_before_downstream() {
+        let reasoning = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"analysis\"}}]}\n\n");
+        let tool = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\n");
+        let filter = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"Sorry, I can't respond to this question.\"},\"finish_reason\":\"content_filter\"}]}\n\n");
+        let chunks = std::iter::repeat_n(reasoning.clone(), 2_000_000 / reasoning.len())
+            .chain([tool, filter]).map(Ok);
+        let held = hold_workbuddy_stream(200, futures::stream::iter(chunks).boxed()).await;
+        assert!(held.is_workbuddy_refusal());
+    }
+
+    #[tokio::test]
+    async fn late_filter_becomes_stream_error_while_healthy_bytes_are_preserved() {
+        let frame = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"analysis\"}}]}\n\n";
+        let prefix = Bytes::from(frame.repeat(WORKBUDDY_HOLD_CAP_BYTES / frame.len() + 1));
+        for (ending, filtered) in [
+            (b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n".as_slice(), true),
+            (b"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n".as_slice(), false),
+        ] {
+            let source = futures::stream::iter([Ok(prefix.clone()), Ok(Bytes::copy_from_slice(&ending[..24])), Ok(Bytes::copy_from_slice(&ending[24..]))]).boxed();
+            let held = hold_workbuddy_stream(200, source).await;
+            assert!(!held.is_workbuddy_refusal());
+            let mut output = held.into_stream(None);
+            assert_eq!(output.next().await.unwrap().unwrap(), prefix);
+            if filtered {
+                assert_eq!(output.next().await.unwrap().unwrap_err().to_string(), WORKBUDDY_REFUSAL_ERROR);
+            } else {
+                assert_eq!(output.next().await.unwrap().unwrap(), ending);
+            }
+            assert!(output.next().await.is_none());
+        }
+    }
+
+    #[test]
+    fn recognizes_workbuddy_refusal_field_without_finish_reason() {
+        let text = "data: {\"choices\":[{\"delta\":{\"refusal\":\"Sorry, I can't respond to this question.\"}}]}\n\ndata: [DONE]\n\n";
+        assert!(workbuddy_refusal(text));
     }
 }

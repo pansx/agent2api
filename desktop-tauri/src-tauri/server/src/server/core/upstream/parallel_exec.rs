@@ -572,11 +572,36 @@ pub(super) async fn execute_single_target_for_parallel(
     }
     let refusal_finishes = adapter.stream_refusal_finishes();
     let refusal_markers = adapter.stream_refusal_markers();
-    let gate = if (!refusal_finishes.is_empty() || !refusal_markers.is_empty())
+    let workbuddy = crate::server::core::providers::workbuddy::is_workbuddy_family(provider_id);
+    let gate = if (workbuddy || !refusal_finishes.is_empty() || !refusal_markers.is_empty())
         && response_protocol == UpstreamResponse::Chat
         && response.status().is_success()
     {
-        let head = refusal::hold_head(response).await;
+        let head = refusal::hold_head(response, workbuddy).await;
+        if workbuddy && head.is_workbuddy_refusal() {
+            let message = refusal::WORKBUDDY_REFUSAL_ERROR;
+            let class = UpstreamErrorClass::ContentBlocked {
+                status: 502,
+                message: message.to_string(),
+                upstream_code: None,
+            };
+            let body = json!({ "code": "content_blocked", "message": message });
+            let decision = super::error_policy::decide_with(
+                &budget.policy,
+                provider_id,
+                &wire_model,
+                &class,
+                502,
+                &body,
+                false,
+                false,
+            );
+            let mut error = super::error_policy::classified_error(&class, &body);
+            super::error_policy::attach(&mut error, &decision);
+            branch_telemetry
+                .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+            return Err(error);
+        }
         let refusal_hit = match refusal::matched_refusal_marker(&head.buffered, refusal_markers) {
             Some(marker) => Some((
                 format!("上游以正文拒绝本次答复（命中标记「{marker}」）：本次答复不采纳"),

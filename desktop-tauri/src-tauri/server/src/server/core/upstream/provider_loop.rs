@@ -613,7 +613,7 @@ pub(super) async fn forward_with_providers(
     }
     crate::server::core::plugin_host::account_egress::scope(
         ctx.telemetry,
-        attempt_queue(service, &ctx, &provider_ids, slot, connections),
+        attempt_queue(service, &ctx, provider_ids, slot, connections),
     ).await
 }
 
@@ -712,7 +712,7 @@ fn filter_by_key_scope(
 async fn attempt_queue(
     service: &UpstreamService,
     ctx: &ProviderContext<'_>,
-    provider_ids: &[&str],
+    mut provider_ids: Vec<&str>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
 ) -> Result<ForwardOutcome, GatewayError> {
@@ -816,7 +816,7 @@ async fn attempt_queue(
             return Err(cancellation::cancelled_error());
         }
         let mut target = match super::account_admission::select(
-            service, provider_ids, &cooldown_keys, &tried_ids, ctx.pinned_account,
+            service, &provider_ids, &cooldown_keys, &tried_ids, ctx.pinned_account,
             &conv_key, &ctx.routing, connections, ctx.telemetry,
         ).await {
             Ok(target) => target,
@@ -901,7 +901,7 @@ async fn attempt_queue(
                         return Err(cancellation::cancelled_error());
                     }
                     let mut error = error;
-                    if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
+                    if super::error_policy_finish::finish_failure(service, ctx, &provider_ids, &cooldown_keys,
                         &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                         last_error = Some(error); continue 'accounts;
                     }
@@ -1042,7 +1042,12 @@ async fn attempt_queue(
                         }
                     }
                     let mut error = error;
-                    if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
+                    if error.code.as_deref() == Some("workbuddy_content_blocked")
+                        && crate::server::core::providers::workbuddy::is_workbuddy_family(provider_id)
+                    {
+                        provider_ids.retain(|id| !crate::server::core::providers::workbuddy::is_workbuddy_family(id));
+                    }
+                    if super::error_policy_finish::finish_failure(service, ctx, &provider_ids, &cooldown_keys,
                         &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                         last_error = Some(error); continue 'accounts;
                     }
@@ -1321,7 +1326,7 @@ async fn attempt_queue(
                     if i32::from(readiness::LOCAL_PRECONDITION_STATUS) != error.status_code {
                         if account_unavailable || error.status_code == 501 {
                             let mut error = error;
-                            if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
+                            if super::error_policy_finish::finish_failure(service, ctx, &provider_ids, &cooldown_keys,
                                 &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                                 last_error = Some(error); continue 'accounts;
                             }
@@ -1332,7 +1337,7 @@ async fn attempt_queue(
                     if ctx.telemetry.replay_guard().blocked() { return Err(error); }
                     if defer_to_next_account(
                         service,
-                        provider_ids,
+                        &provider_ids,
                         &cooldown_keys,
                         &mut tried_ids,
                         &target,
@@ -1389,7 +1394,7 @@ async fn attempt_queue(
                     }
                     if ctx.telemetry.replay_guard().blocked() { return Err(error); }
                     if target.account_id.as_deref().is_some_and(|id| rotate::allows_route_skip(service, id))
-                        && rotate::pick_next_account(service, provider_ids, &cooldown_keys,
+                        && rotate::pick_next_account(service, &provider_ids, &cooldown_keys,
                             &tried_ids, ctx.pinned_account, &ctx.routing).is_some()
                         && take_switch(&mut switches_left, switch_total)
                     {
@@ -1773,7 +1778,7 @@ async fn attempt_queue(
                         Some(&failure.error.message),
                     );
                     let mut error = failure.error;
-                    if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
+                    if super::error_policy_finish::finish_failure(service, ctx, &provider_ids, &cooldown_keys,
                         &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                         last_error = Some(error); continue 'accounts;
                     }
@@ -1840,11 +1845,35 @@ async fn attempt_queue(
         // **配额耗尽**写成一次 200 + 正常正文，`finish_reason` 干脆不存在 ——
         // 只看状态码与 `finish_reason` 会把它当成一次成功答复（账号不冷却、不换家）。
         let refusal_markers = adapter.stream_refusal_markers();
-        let gate = if (!refusal_finishes.is_empty() || !refusal_markers.is_empty())
+        let workbuddy = crate::server::core::providers::workbuddy::is_workbuddy_family(provider_id);
+        let gate = if (workbuddy || !refusal_finishes.is_empty() || !refusal_markers.is_empty())
             && response_protocol == crate::server::core::providers::adapter::UpstreamResponse::Chat
             && response.status().is_success()
         {
-            let head = refusal::hold_head(response).await;
+            let head = refusal::hold_head(response, workbuddy).await;
+            if workbuddy && head.is_workbuddy_refusal() {
+                provider_ids.retain(|id| !crate::server::core::providers::workbuddy::is_workbuddy_family(id));
+                if let Some(capture) = ctx.telemetry.capture() {
+                    capture.push(&head.buffered);
+                }
+                let message = refusal::WORKBUDDY_REFUSAL_ERROR;
+                let class = UpstreamErrorClass::ContentBlocked {
+                    status: 502, message: message.to_string(), upstream_code: None,
+                };
+                let body = json!({ "code": "content_blocked", "message": message });
+                let decision = super::error_policy::decide_with(
+                    &budget.policy, provider_id, &wire_model, &class, 502, &body, false, false,
+                );
+                let mut error = super::error_policy::classified_error(&class, &body);
+                super::error_policy::attach(&mut error, &decision);
+                ctx.telemetry.finish_last_attempt(Some(502), Some(message));
+                if super::error_policy_finish::finish_failure(service, ctx, &provider_ids, &cooldown_keys,
+                    &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
+                    last_error = Some(error);
+                    continue 'accounts;
+                }
+                return Err(error);
+            }
             // 两条判据汇成一个三元组 `(给明细的文案, 是不是配额型, 给客户端标签)`：
             //   · 配额型（**正文标记**命中）⇒ **罚账号**（冷却到正文里的窗口重置时刻）+ 换家；
             //   · 内容型（`finish_reason` 命中）⇒ 不罚账号（内容问题，换谁都会拒）+ 换家。
@@ -1879,7 +1908,7 @@ async fn attempt_queue(
                 let mut error = super::error_policy::classified_error(&class, &body);
                 super::error_policy::attach(&mut error, &decision);
                 ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
-                if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
+                if super::error_policy_finish::finish_failure(service, ctx, &provider_ids, &cooldown_keys,
                     &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                     last_error = Some(error); continue 'accounts;
                 }
@@ -2592,6 +2621,26 @@ pub(super) async fn attempt_stateful(
             ctx.client_headers, target.proxy.clone(), ctx.stream, ctx.telemetry, budget,
         ).await
     };
+    let forwarded = if crate::server::core::providers::workbuddy::is_workbuddy_family(provider_id)
+        && ctx.images.is_none()
+    {
+        match forwarded {
+            Ok(ForwardOutcome::Stream { status, stream }) => {
+                let head = refusal::hold_workbuddy_stream(status, Box::pin(stream)).await;
+                if head.is_workbuddy_refusal() {
+                    Err(GatewayError::with_status(502, refusal::WORKBUDDY_REFUSAL_ERROR)
+                        .with_code("workbuddy_content_blocked"))
+                } else {
+                    Ok(ForwardOutcome::Stream { status, stream: Box::new(head.into_stream(None)) })
+                }
+            }
+            Ok(ForwardOutcome::Completion { body }) if refusal::workbuddy_refusal(&body.to_string()) => {
+                Err(GatewayError::with_status(502, refusal::WORKBUDDY_REFUSAL_ERROR)
+                    .with_code("workbuddy_content_blocked"))
+            }
+            other => other,
+        }
+    } else { forwarded };
     match forwarded {
         Ok(outcome) => {
             // 收到响应流还不能证明成功；提前写账号也会作废该流的条件冷却来源。

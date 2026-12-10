@@ -3,7 +3,7 @@
 #   kubectl --context k3s-frps apply -f deploy/k8s/agent2api.yaml
 #
 # 前置：
-#   1. 镜像已推到 ACR（3.0.8-fork.1-f0ae4db 或更新 tag），见文件末尾「构建」。
+#   1. 当前镜像已导入 pansx-ubuntu 的 k3s 容器运行时，见 README。
 #   2. 同 namespace 的 imagePullSecret `acr-pull` 已创建（从 workbuddy2api 复制）。
 #   3. Secret `agent2api-admin` 已创建（见文件末尾「管理员账号」）。
 #
@@ -71,7 +71,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: agent2api
-          image: crpi-uj5w1t4aai9wiimi.cn-hangzhou.personal.cr.aliyuncs.com/pansx1/agent2api:3.4.2
+          image: localhost:5000/agent2api:3.6.6-wb-fallback-20261210
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

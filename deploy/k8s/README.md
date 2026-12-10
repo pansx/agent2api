@@ -6,7 +6,7 @@
 | 项 | 值 |
 | --- | --- |
 | 命名空间 | `agent2api` |
-| 镜像 | `crpi-uj5w1t4aai9wiimi.cn-hangzhou.personal.cr.aliyuncs.com/pansx1/agent2api:3.4.2` |
+| 镜像 | `localhost:5000/agent2api:3.6.6-wb-fallback-20261210`（已导入目标节点） |
 | 端口 | Service 3065 → NodePort 30665 |
 | 数据卷 | `agent2api-data`（2Gi，挂 `/data`） |
 | 调度节点 | `pansx-ubuntu`（局部卷绑节点） |
@@ -50,6 +50,17 @@ kubectl --context k3s-frps set image deploy/agent2api \
 RWO 卷 + SQLite，所以是 `Recreate` 策略：升级会短暂停服（数秒），不会出现两个
 Pod 同时开库。
 
+当前 3.6.6 补丁镜像从 `v3.6.6` 和本地 WorkBuddy 拒答回退补丁构建（补丁备份于 `data/agent2api-v3.6.6-workbuddy-fallback.patch`）。
+若更换节点或本地镜像丢失，可在保存归档的节点上执行：
+
+```sh
+k3s ctr images import /var/lib/rancher/k3s/storage/agent2api-upgrade-3.6.6-20261210/agent2api-3.6.6-wb-fallback-20261210.tar
+```
+
+回滚到 3.6.1 补丁镜像时，可把 Deployment 镜像切回 `localhost:5000/agent2api:3.6.1-wb-fallback-r3-20261203`，若数据库 schema 已升级需同步恢复升级前备份。
+
+3.6.6 停机前数据备份位于 `/var/lib/rancher/k3s/storage/agent2api-upgrade-3.6.6-20261210/pre-upgrade-20261210/`。
+
 ## 与容器默认形态的差异
 
 | 环境变量 | 集群取值 | 原因 |
@@ -62,21 +73,15 @@ Pod 同时开库。
 丢弃全部 capabilities、`seccompProfile=RuntimeDefault`；`/tmp` 用 emptyDir
 （凭据导入、数据库备份会写临时目录）。
 
-## 3.3 起：提供商实现改走插件
+## 3.6.1：提供商改用 WASM 插件
 
-3.3.0 起网关本体不内置任何「怎么打上游」的实现，转发 / 账号解析全在提供商
-插件里（官方包 `agent2api-providers`，索引 `Agent2plugin/Agent2plugin`）。
-首次启动会从 GitHub 自动下载官方插件到 `/data/plugins` 并拉起宿主进程 ——
-Pod 必须能出网访问 `raw.githubusercontent.com` 与 `api.github.com`（本集群
-实测 200）。插件缺失时 `/v1/*` 一律 503「需要安装插件」，但网关本身照常存活。
+3.6.1 已停止加载原生提供商合集。升级时需要为已有账号安装对应的签名 WASM 包，
+插件文件和注册表保存在 `/data/plugins`，目录服务来自 `agent2api.dev`。
+这次已部署 19 个独立插件，其中 WorkBuddy 国内版和国际版均为 `0.1.2`。
 
 `SELF_UPDATE=0` 只关面板内的程序自更新，不影响插件下载与更新；插件随 PVC
 持久化，Pod 重建不会丢。
 
-每日签到 / 新手福利 / 活动套餐各张卡有没有账号，取决于插件申报的
-`CheckinInfo`（`daily` / `onboarding` / `plans` / `growth`）——网关不判断
-「这家能不能签」，只按申报分派。当前这版插件下本集群落在每日签到范围内的
-是 37 个账号；装了什么插件、申报了什么，这张表就跟着变。
 
 ## 3.4 起：模型调用必须带网关 Key
 
