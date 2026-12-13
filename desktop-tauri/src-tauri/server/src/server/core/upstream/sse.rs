@@ -4,8 +4,9 @@
 //! ── 为什么需要它 ────────────────────────────────────────────
 //! 上游把思考（reasoning_content）拆成 1-2 个词一帧的小分片，部分客户端按
 //! SSE 帧渲染思考块，会把一句思考碎成几十个小块。透传时把相邻 reasoning 帧
-//! 攒到 ≥ REASONING_COALESCE_CHARS（或遇到非 reasoning 事件/流结束）再下发，
-//! **只影响分帧粒度，不改变任何内容**。
+//! 攒到 ≥ REASONING_COALESCE_CHARS，或由外层转发流在等待超过
+//! REASONING_COALESCE_MAX_WAIT 后定时冲刷（或遇到非 reasoning 事件/流结束）
+//! 再下发，**只影响分帧粒度，不改变任何内容**。
 //!
 //! ── 契约（逐条对照 Node 的 Transform）────────────────────────
 //!   - 按 `\n` 切行，**跨 chunk 的半行留在 tail 里**（网络分片不会按行对齐，
@@ -71,8 +72,11 @@ use crate::server::logging;
 
 use super::usage::RequestTelemetry;
 
-/// 思考（reasoning_content）帧合并阈值（照抄 Node 的 REASONING_COALESCE_CHARS）
-pub const REASONING_COALESCE_CHARS: usize = 60;
+/// 思考（reasoning_content）帧合并的字符阈值：兼顾防客户端碎块渲染与流式顺滑度
+pub const REASONING_COALESCE_CHARS: usize = 20;
+
+/// 思考（reasoning_content）帧合并的最大等待时间：未攒满字符阈值时到期即冲刷，避免顿挫
+pub const REASONING_COALESCE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(180);
 
 /// 一帧的输出：`Bytes` 已经是完整的 `data: ...\n\n` 字节串
 pub type Frame = Bytes;
@@ -216,6 +220,8 @@ struct FrameMeta {
 /// reasoning 合并状态机
 pub struct ReasoningCoalescer {
     acc: String,
+    /// 每次 `acc` 从空变为非空时递增，供外层转发流识别「是否是同一批待冲刷的思考」
+    reasoning_batch_id: u64,
     meta: FrameMeta,
     /// 跨 chunk 的半行缓冲（网络分片不会按行对齐）
     ///
@@ -250,6 +256,7 @@ impl ReasoningCoalescer {
     pub fn new() -> Self {
         Self {
             acc: String::new(),
+            reasoning_batch_id: 0,
             meta: FrameMeta::default(),
             tail: Vec::new(),
             overflowed: false,
@@ -309,6 +316,22 @@ impl ReasoningCoalescer {
     /// 成功的补全。
     pub fn overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    /// 当前是否有滞留的思考文本待下发；若有，返回该批次号。
+    /// 外层流式转发器据此武装/撤销定时冲刷，且同一批次追加字符时不重置倒计时。
+    pub fn pending_reasoning_batch(&self) -> Option<u64> {
+        (!self.acc.is_empty()).then_some(self.reasoning_batch_id)
+    }
+
+    /// 主动冲刷当前已累积的思考文本（定时冲刷到期时由外层转发流调用）。
+    pub fn flush_reasoning(&mut self) -> Option<Frame> {
+        if self.acc.is_empty() {
+            return None;
+        }
+        let frame = self.coalesced_frame();
+        self.acc.clear();
+        Some(frame)
     }
 
     /// 流结束：冲刷累积的 reasoning。
@@ -434,7 +457,12 @@ impl ReasoningCoalescer {
         // 且因「已吐过 tool_call 参数」拒绝重试）：见 `carries_terminal_signal`。
         if reasoning.is_some() && !other_delta && !carries_terminal_signal(&chunk) {
             if let Some(text) = reasoning {
-                self.acc.push_str(&text);
+                if !text.is_empty() {
+                    if self.acc.is_empty() {
+                        self.reasoning_batch_id = self.reasoning_batch_id.wrapping_add(1);
+                    }
+                    self.acc.push_str(&text);
+                }
             }
             if self.acc.chars().count() >= REASONING_COALESCE_CHARS {
                 out.push(self.coalesced_frame());
@@ -457,40 +485,68 @@ impl ReasoningCoalescer {
         }
     }
 
-    /// 透传一帧，必要时把 `model` 改写成客户端请求的名字。
+    /// 透传一帧，必要时把 `model` 改写成客户端请求的名字，并把非法的
+    /// `choices[].finish_reason == ""` 归一为 OpenAI 规范要求的 `null`。
     ///
-    /// ── 为什么只改 model、不做别的 ─────────────────────────────
-    /// 回写是**客户端可见语义**的修正（客户端按自己给的名字识别响应），
-    /// 因此值得做；帧里的其它字段一律原样透传 —— 上游的异常/噪声字段
-    /// （空 tool_calls 数组之类）即便看起来像是 bug，也不该由网关擅自删除，
-    /// 那会让「代理看到的内容」与「上游发的」出现无从解释的差异。
-    /// 未配置回写（workbuddy）时返回**原行的字节**，透传逐字节不变。
+    /// ── 为什么做这两项改写、不做别的 ─────────────────────────────
+    /// - `model` 回写是客户端可见语义的修正（客户端按自己给的名字识别响应）；
+    /// - `finish_reason` 在 OpenAI 协议里是 nullable enum，`""` 是非法值，
+    ///   严格校验的客户端（如 Qoder）会直接整轮报错中断，且网关自身读取时
+    ///   也把 `""` 等价于 `null`。
+    /// 其余字段一律原样透传；两项都不需要改写时返回**原行的字节**，零开销逐字节不变。
     ///
     /// 序列化用 `serde_json::to_string`（紧凑、无空格），与源实现
     /// `JSON.stringify(parsed)` 同形；失败时退回原行（宁可少一次改写，
     /// 也不要下发一条拼坏的帧）。
     fn rewritten_frame(&self, line: &str, chunk: &Value) -> Frame {
-        let Some(rewrite) = &self.rewrite else {
-            return plain_frame(line);
-        };
         let Some(object) = chunk.as_object() else {
             return plain_frame(line);
         };
         // 上游没带 model 时**不补**：源实现同样只在 `'model' in parsed` 时才改写
         // （补一个客户端自己会填的字段没有意义，反而给「上游到底回了什么」加噪音）
-        if !object.contains_key("model") {
-            return plain_frame(line);
-        }
-        let current = object.get("model").and_then(Value::as_str).unwrap_or("");
-        if current == rewrite.requested {
+        let need_model_rewrite = self.rewrite.as_ref().is_some_and(|rewrite| {
+            object.contains_key("model")
+                && object.get("model").and_then(Value::as_str).unwrap_or("") != rewrite.requested
+        });
+        let need_finish_reason_fix = object
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    choice
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(str::is_empty)
+                })
+            });
+        if !need_model_rewrite && !need_finish_reason_fix {
             return plain_frame(line);
         }
         let mut next = chunk.clone();
         if let Some(map) = next.as_object_mut() {
-            map.insert(
-                "model".to_string(),
-                Value::String(rewrite.requested.clone()),
-            );
+            if need_model_rewrite {
+                if let Some(rewrite) = &self.rewrite {
+                    map.insert(
+                        "model".to_string(),
+                        Value::String(rewrite.requested.clone()),
+                    );
+                }
+            }
+            if need_finish_reason_fix {
+                if let Some(choices) = map.get_mut("choices").and_then(Value::as_array_mut) {
+                    for choice in choices {
+                        if let Some(choice_map) = choice.as_object_mut() {
+                            if choice_map
+                                .get("finish_reason")
+                                .and_then(Value::as_str)
+                                .is_some_and(str::is_empty)
+                            {
+                                choice_map.insert("finish_reason".to_string(), Value::Null);
+                            }
+                        }
+                    }
+                }
+            }
         }
         match serde_json::to_string(&next) {
             Ok(text) => Bytes::from(format!("data: {text}\n\n")),
@@ -703,22 +759,42 @@ mod tests {
         r#"data: {"id":"cmb-22097200b9bf11f1a8cfb69a5c373198","model":"deepseek-v4.1-flash","object":"chat.completion.chunk","created":1790436599,"choices":[{"index":0,"delta":{"content":":\n","reasoning_content":"","function_call":null,"refusal":"","tool_calls":[],"extra_fields":null},"logprobs":null,"finish_reason":""}],"usage":null}"#,
     ];
 
+    fn normalized_captured(line: &str) -> String {
+        let json_part = line.strip_prefix("data: ").expect("CAPTURED 应为 data: 行");
+        let mut value: Value = serde_json::from_str(json_part).expect("CAPTURED 应为合法 JSON");
+        if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
+            for choice in choices {
+                if let Some(map) = choice.as_object_mut() {
+                    if map
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(str::is_empty)
+                    {
+                        map.insert("finish_reason".to_string(), Value::Null);
+                    }
+                }
+            }
+        }
+        format!("data: {}\n\n", serde_json::to_string(&value).expect("重新序列化失败"))
+    }
+
     #[test]
     fn a_replayed_production_stream_keeps_only_the_text_bearing_frames() {
         let stream: String = CAPTURED.iter().map(|line| format!("{line}\n\n")).collect();
+        let normalized_all: String = CAPTURED.iter().map(|line| normalized_captured(line)).collect();
         let text_bearing: Vec<String> = vec![0, 2, 4, 6]
             .into_iter()
-            .map(|index| format!("{}\n\n", CAPTURED[index]))
+            .map(|index| normalized_captured(CAPTURED[index]))
             .collect();
 
-        // 开启：只留带正文的四帧，且每帧逐字节不变（丢帧是整帧丢，不重写）
+        // 开启：只留带正文的四帧，并将非法的 finish_reason:"" 归一为 null
         let mut on = coalescer(true);
         let dropped = feed(&mut on, &stream);
         assert_eq!(dropped, text_bearing.concat(), "开启时应当只留下带正文的帧");
 
-        // 关闭：七帧原样出去 —— 与接入本功能前的字节完全一致
+        // 关闭：七帧全部保留（仅将非法的 finish_reason:"" 归一为 null）
         let mut off = coalescer(false);
-        assert_eq!(feed(&mut off, &stream), stream, "关掉时要逐字节透传整段流");
+        assert_eq!(feed(&mut off, &stream), normalized_all, "关掉时应保留全部七帧并归一空 finish_reason");
 
         // 客户端拼出来的正文（两种开关对照）
         let content_of = |text: &str| -> String {
@@ -789,6 +865,7 @@ mod tests {
     #[test]
     fn a_capable_provider_with_the_switch_off_still_streams_byte_identical_frames() {
         let stream: String = CAPTURED.iter().map(|line| format!("{line}\n\n")).collect();
+        let expected: String = CAPTURED.iter().map(|line| normalized_captured(line)).collect();
         let declared_but_switched_off =
             FramePolicy::assembled(None, true, false).strip_newline_chunks;
         let mut coalescer = ReasoningCoalescer::new().with_policy(FramePolicy {
@@ -801,7 +878,28 @@ mod tests {
             .iter()
             .map(|frame| String::from_utf8_lossy(frame).to_string())
             .collect();
-        assert_eq!(out, stream, "开关关着时七帧要一字不动地出去");
+        assert_eq!(out, expected, "开关关着时七帧全部保留，仅将非法空 finish_reason 归一为 null");
+    }
+
+    #[test]
+    fn empty_finish_reason_is_normalized_to_null_while_valid_frames_stay_byte_identical() {
+        let mut coalescer = ReasoningCoalescer::new();
+
+        // 非法空串 finish_reason:"" 归一为 null
+        let bad = r#"data: {"id":"cmb-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}"#;
+        let out = feed(&mut coalescer, &format!("{bad}\n\n"));
+        assert!(out.contains(r#""finish_reason":null"#), "空 finish_reason 必须归一为 null: {out}");
+        assert!(!out.contains(r#""finish_reason":"""#), "不能残留空串 finish_reason: {out}");
+
+        // 合法的 null / stop 保持逐字节原样透传
+        let good_null = frame(json!({"content": "ok"}));
+        assert_eq!(feed(&mut coalescer, &good_null), good_null);
+        let good_stop = raw(json!({
+            "id": "cmb-1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }));
+        assert_eq!(feed(&mut coalescer, &good_stop), good_stop);
     }
 
     /// OfficeAce 工具调用流的**收尾帧原样字节**（NAS dev `debug_traffic`，

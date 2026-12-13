@@ -61,9 +61,14 @@ export type Account = {
   proxy?: {
     source?: string
     id?: string
+    label?: string
     protocol?: string
     host?: string
     port?: number | null
+    config?: {
+      source?: string
+      proxyId?: string
+    } | null
   } | null
   maxConcurrent?: number
   maxRpm?: number
@@ -100,6 +105,7 @@ export type SessionPayload = {
   }
   providerIcons?: Record<string, string>
   claimVerificationProviders?: string[]
+  accountVerificationProviders?: string[]
   lastRequestModel?: string | null
   routedAccountId?: string | null
   defaultModel?: string | null
@@ -211,7 +217,7 @@ export function fetchAccountUsage(id: string): Promise<{ results?: UsageRow[] }>
 
 /* ─── 动态添加账号 ───────────────────────────────────────── */
 
-import type { Alicom4Config, GeetestConfig } from '../../../ui-shared/plugin-captcha-frames'
+import type { Alicom4Config, AliyunLoginConfig, GeetestConfig, LoginQr } from '../../../ui-shared/plugin-captcha-frames'
 
 export type DynamicLoginPromptOption = {
   value: string
@@ -236,6 +242,7 @@ export type DynamicLoginField = {
 export type SmsChallenge =
   | ({ type: 'geetest' } & GeetestConfig)
   | ({ type: 'alicom4' } & Alicom4Config)
+  | ({ type: 'aliyun' } & AliyunLoginConfig)
   | { type: 'external'; url: string }
 
 export type SmsConfig = {
@@ -248,7 +255,9 @@ export type SmsConfig = {
   codeMaxLength: number
   resendAfterSeconds: number
   expiresAfterSeconds: number
-  challenge?: { type: 'alicom4'; captchaId: string }
+  challenge?:
+    | { type: 'alicom4'; captchaId: string }
+    | ({ type: 'aliyun' } & AliyunLoginConfig)
 }
 
 export type DynamicLoginMethod = {
@@ -286,6 +295,7 @@ export type DynamicLoginStart = {
   flow?: string
   provider?: string
   methodIndex?: number
+  managedLogin?: boolean
   url?: string
   authUrl?: string
   instructions?: string
@@ -326,11 +336,39 @@ export type GenericInteractionStep = {
     optional: boolean
     options: Array<{ value: string; label: string }>
   }>
-  captcha?: GeetestConfig | Alicom4Config | null
-  qr?: { url: string; expiresAt: number } | null
+  captcha?: GeetestConfig | Alicom4Config | AliyunLoginConfig | null
+  qr?: LoginQr | null
 }
 
-export type LoginInteractionStep = SmsInteractionStep | GenericInteractionStep
+export type ManagedInteractionStep = {
+  id: string
+  type: 'managed'
+  provider: string
+  flow: string
+  methodIndex: number
+  status: 'preparing' | 'ready' | 'processing'
+  title: string
+  message: string
+  fields: []
+  expiresAt: number
+  remainingMs: number
+  captcha: null | {
+    engine: 'aliyun'
+    protocol: 'v2'
+    configId: string
+    prefix: string
+    sceneId: string
+    region: string
+  }
+  browser: null | {
+    url: string
+    browserMode: 'external' | 'embedded'
+    manualCallback: boolean
+    callbackInput: 'url'
+  }
+}
+
+export type LoginInteractionStep = SmsInteractionStep | GenericInteractionStep | ManagedInteractionStep
 
 export type DynamicLoginWait = {
   pending?: boolean
@@ -407,7 +445,7 @@ export function submitLoginInteraction(
 export function submitDynamicCallback(
   state: string,
   callbackUrl: string,
-): Promise<{ accountId?: string; accepted?: boolean; hint?: string }> {
+): Promise<{ accountId?: string; accepted?: boolean; retryable?: boolean; nextUrl?: string; hint?: string }> {
   return apiCall('/api/session/login/callback', {
     method: 'POST',
     body: { state, callbackUrl },
@@ -624,6 +662,86 @@ export function removeModelMapping(payload: {
   return apiCall<ManageView>('/api/models/mappings/remove', { method: 'POST', body: payload })
 }
 
+export type CustomProviderModelRecord = {
+  id: string
+  kind?: string
+  enabled?: boolean
+  reasoning?: string
+  protocol?: string
+  capabilities?: Record<string, unknown>
+  supports_image_generation?: boolean
+  supports_image_editing?: boolean
+  supports_embeddings?: boolean
+  supports_rerank?: boolean
+  supports_decisions?: boolean
+  reasoningLevels?: string[] | null
+  pricing?: import('./pricing').ModelPricingInfo | null
+}
+
+export type CustomProviderMappingRecord = {
+  alias: string
+  target: string
+  enabled?: boolean
+  reasoning?: string
+}
+
+export type CustomProviderRecord = CustomProviderSummary
+
+export function createCustomProvider(payload: {
+  name: string
+  protocol: string
+  baseUrl: string
+  urlSuffix?: string
+  presetKey?: string
+  headers?: Record<string, string>
+  anthropicToolType?: string
+  clientEmulation?: string
+  balanceScheme?: string
+  apiKey?: string
+  noAuth?: boolean
+  accountName?: string
+  models?: Array<{ id: string; enabled?: boolean; reasoning?: string; protocol?: string }>
+}): Promise<{ provider?: CustomProviderRecord; account?: Account }> {
+  return apiCall<{ provider?: CustomProviderRecord; account?: Account }>('/api/custom-providers', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function addCustomProviderAccount(payload: {
+  provider: string
+  name?: string
+  apiKey?: string
+  noAuth?: boolean
+}): Promise<{ account?: Account }> {
+  return apiCall<{ account?: Account }>('/api/accounts', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function saveCustomProviderModels(payload: {
+  providerId: string
+  models: Array<{
+    id: string
+    enabled: boolean
+    reasoning: string
+    protocol?: string
+    capabilities?: Record<string, unknown>
+  }>
+  mappings: Array<{
+    alias: string
+    target: string
+    enabled: boolean
+    reasoning: string
+  }>
+}): Promise<{ provider?: CustomProviderRecord }> {
+  return apiCall<{ provider?: CustomProviderRecord }>('/api/custom-providers/models', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
 export type ModelTestImage = {
   id: string
   url?: string
@@ -780,10 +898,16 @@ export type GatewayKey = {
   masked?: string
   enabled?: boolean
   createdAt?: number
+  expiresAt?: number | null
+  expired?: boolean
   allowedProviders?: string[]
   allowedAccounts?: string[]
   allowedRoutingGroups?: string[]
   allowedModels?: string[]
+  providerListMode?: 'allow' | 'deny'
+  accountListMode?: 'allow' | 'deny'
+  routingGroupListMode?: 'allow' | 'deny'
+  modelListMode?: 'allow' | 'deny'
   maxConcurrent?: number | null
   inFlight?: number
   usageLimit?: KeyUsageLimit | null
@@ -810,6 +934,11 @@ export function createKey(payload: {
   allowedAccounts?: string[]
   allowedRoutingGroups?: string[]
   allowedModels: string[]
+  providerListMode?: 'allow' | 'deny'
+  accountListMode?: 'allow' | 'deny'
+  routingGroupListMode?: 'allow' | 'deny'
+  modelListMode?: 'allow' | 'deny'
+  expiresAt?: number | null
   maxConcurrent?: number | null
   usageLimit?: KeyUsageLimit | null
 }): Promise<KeysPayload & { created?: GatewayKey }> {
@@ -825,6 +954,11 @@ export function updateKey(
     allowedAccounts?: string[]
     allowedRoutingGroups?: string[]
     allowedModels?: string[]
+    providerListMode?: 'allow' | 'deny'
+    accountListMode?: 'allow' | 'deny'
+    routingGroupListMode?: 'allow' | 'deny'
+    modelListMode?: 'allow' | 'deny'
+    expiresAt?: number | null
     maxConcurrent?: number | null
     usageLimit?: KeyUsageLimit | null
   },
@@ -867,10 +1001,20 @@ export type GatewayConfig = {
   apiKeySet?: boolean
   locale?: string | null
   defaultModel?: string | null
+  newAccountsDisabledByDefault?: boolean
 }
 
 export function fetchGatewayConfig(signal?: AbortSignal): Promise<GatewayConfig> {
   return apiCall<GatewayConfig>('/api/config', { signal })
+}
+
+export function saveGatewayConfig(
+  patch: { newAccountsDisabledByDefault?: boolean },
+): Promise<GatewayConfig> {
+  return apiCall<GatewayConfig>('/api/config', {
+    method: 'POST',
+    body: patch,
+  })
 }
 
 export type CustomProviderSummary = {
@@ -879,9 +1023,14 @@ export type CustomProviderSummary = {
   label?: string
   protocol?: string
   baseUrl?: string
+  urlSuffix?: string
+  presetKey?: string
+  enabled?: boolean
   headers?: Record<string, string>
   extraBody?: Record<string, unknown>
   extraBodyMode?: 'default' | 'override' | string
+  models?: CustomProviderModelRecord[]
+  mappings?: CustomProviderMappingRecord[]
 }
 
 export function fetchCustomProviders(signal?: AbortSignal): Promise<{ providers?: CustomProviderSummary[] }> {

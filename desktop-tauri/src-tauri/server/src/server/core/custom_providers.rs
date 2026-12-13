@@ -1282,7 +1282,7 @@ pub fn set_models(id: &str, models: Value, mappings: Value) -> Result<Value, Gat
         let groups = config::routing_profiles();
         if models.iter().filter_map(|item| item.get("id").and_then(Value::as_str))
             .chain(mappings.iter().filter_map(|item| item.get("alias").and_then(Value::as_str)))
-            .any(|model| groups.group_for_model(model).is_some()) {
+            .any(|model| groups.group_for_id(model).is_some()) {
             return Err(GatewayError::with_status(409, "模型或映射的对外 ID 已被自定义路由组占用"));
         }
         bindings::validate_change(&previous, &models, &mappings)?;
@@ -1337,9 +1337,21 @@ pub fn carriers_of_model(name: &str) -> Vec<String> {
 /// `model_rules::reasoning_is_off`）。名字与等级**同源同次解析** —— 拆成两次
 /// 调用就会出现「A 条映射改了名、B 条映射的等级被注入」的串味。
 pub fn wire_model_for(provider_id: &str, requested_name: &str) -> (String, Option<String>) {
-    let requested = requested_name.trim();
+    let stripped = crate::server::core::providers::catalog::split_provider_prefixed_model(requested_name)
+        .filter(|(target_provider, _)| target_provider.eq_ignore_ascii_case(provider_id))
+        .map(|(_, inner)| inner);
+    let requested = stripped.as_deref().unwrap_or(requested_name).trim();
     get(provider_id).and_then(|provider| bindings::resolve(&provider, requested))
         .unwrap_or_else(|| (requested.to_string(), None))
+}
+
+/// 路由分组已选定上游目标模型时的直接解析（不经别名重定向）：
+/// 保留模型清单中的精确大小写，并继承该默认模型在模型管理中绑定的思考等级。
+pub fn direct_wire_model_for(provider_id: &str, target_model: &str) -> (String, Option<String>) {
+    let target = target_model.trim();
+    get(provider_id)
+        .and_then(|provider| bindings::resolve_direct(&provider, target))
+        .unwrap_or_else(|| (target.to_string(), None))
 }
 
 /// **服务端代理拉取**上游的模型清单（`POST /api/custom-providers/fetch-models`）。
@@ -1408,7 +1420,7 @@ pub async fn fetch_upstream_models(
     if let Some(message) = &credential.proxy_error {
         return Err(message.clone());
     }
-    let client = egress::client_for(credential.proxy.as_ref());
+    let client = egress::client_for_policy(credential.proxy.as_ref(), !credential.proxy_direct);
     let mut builder = client
         .get(&url)
         .timeout(Duration::from_millis(FETCH_MODELS_TIMEOUT_MS));

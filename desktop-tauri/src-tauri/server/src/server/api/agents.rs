@@ -99,6 +99,10 @@ pub async fn gateway_context(State(state): State<ServerState>) -> Response {
                     "allowedProviders": key.allowed_providers,
                     "allowedAccounts": key.allowed_accounts,
                     "allowedRoutingGroups": key.allowed_routing_groups,
+                    "providerListMode": key.list_modes.providers.as_str(),
+                    "accountListMode": key.list_modes.accounts.as_str(),
+                    "routingGroupListMode": key.list_modes.routing_groups.as_str(),
+                    "modelListMode": key.list_modes.models.as_str(),
                 })
             })
             .collect();
@@ -573,6 +577,45 @@ pub async fn ingest_client_local_direct(
             "success": true,
             "report": report,
             "stats": device_stats,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(value)) => ok_json(value),
+        Ok(Err(error)) => management_error(400, error),
+        Err(error) => management_error(500, error.to_string()),
+    }
+}
+
+/// PUT /api/agents/local-direct/device-name —— 更新指定远端客户端设备在历史本机直连记录中的别名。
+pub async fn rename_client_local_direct_device(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Response {
+    let parsed = match payload(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, error),
+    };
+    let device_id = text(&parsed, "deviceId").to_string();
+    if !valid_device_id(&device_id) {
+        return management_error(400, "缺少有效的 deviceId");
+    }
+    let raw_name = text(&parsed, "deviceName");
+    if raw_name.is_empty() {
+        return management_error(400, "设备名称不能为空");
+    }
+    if raw_name.chars().any(char::is_control) {
+        return management_error(400, "设备名称不能包含控制字符");
+    }
+    let device_name: String = raw_name.chars().take(48).collect();
+    let stats = state.request_stats();
+    match crate::server::core::blocking::run(move || {
+        let updated = stats.rename_local_direct_device(&device_id, &device_name)?;
+        Ok::<Value, String>(json!({
+            "success": true,
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "updated": updated,
         }))
     })
     .await

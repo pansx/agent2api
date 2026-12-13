@@ -417,7 +417,10 @@ impl AccountStore {
         record.insert("priority".to_string(), Value::from(priority));
         let enabled = match payload_object.get("enabled") {
             Some(value) => !matches!(value, Value::Bool(false)),
-            None => existing.as_ref().map(StoredAccount::enabled).unwrap_or(true),
+            None => existing
+                .as_ref()
+                .map(StoredAccount::enabled)
+                .unwrap_or_else(|| !crate::server::config::new_accounts_disabled_by_default()),
         };
         record.insert("enabled".to_string(), Value::Bool(enabled));
         record.insert("proxy".to_string(), resolved_proxy);
@@ -737,8 +740,9 @@ impl AccountStore {
     }
 
     /// 新建账号表单可能附带的账号级设置字段（不参与提供商凭证归一化）。
-    pub(crate) const INITIAL_SETTING_KEYS: [&'static str; 8] = [
+    pub(crate) const INITIAL_SETTING_KEYS: [&'static str; 9] = [
         "enabled",
+        "checkinEnabled",
         "allowRouteSkip",
         "maxConcurrent",
         "maxRpm",
@@ -766,6 +770,11 @@ impl AccountStore {
         if let Some(value) = object.get("enabled") {
             if !value.is_boolean() {
                 return Err(AccountStoreError::bad_request("enabled 必须是布尔值"));
+            }
+        }
+        if let Some(value) = object.get("checkinEnabled") {
+            if !value.is_boolean() {
+                return Err(AccountStoreError::bad_request("checkinEnabled 必须是布尔值"));
             }
         }
         if let Some(value) = object.get("allowRouteSkip") {
@@ -920,6 +929,17 @@ impl AccountStore {
             }
         }
 
+        if let Some(value) = patch.get("checkinEnabled") {
+            let Some(next) = value.as_bool() else {
+                return Err(AccountStoreError::bad_request("checkinEnabled 必须是布尔值"));
+            };
+            let current = record.checkin_enabled();
+            if next != current {
+                record.set_checkin_enabled(next);
+                changes.push(if next { "已开启签到".to_string() } else { "已关闭签到".to_string() });
+            }
+        }
+
         if let Some(value) = patch.get("proxy") {
             let next = crate::server::core::proxies::normalize_account_proxy(value)
                 .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
@@ -960,7 +980,7 @@ impl AccountStore {
                 }
                 record.set_proxy(next.clone());
                 let label = if next.is_null() {
-                    "代理 → 无代理（直连）".to_string()
+                    "代理 → 系统代理".to_string()
                 } else {
                     let described = describe_account_proxy(Some(&next));
                     let label = described

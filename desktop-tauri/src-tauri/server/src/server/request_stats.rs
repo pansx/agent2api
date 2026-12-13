@@ -71,6 +71,7 @@ pub(crate) mod legacy;
 mod aggregate;
 mod daily;
 mod maintenance;
+pub use maintenance::ClearOptions;
 mod record;
 // 报表计算层（纯函数）与「模型请求日志」的查询实现。
 //
@@ -104,7 +105,7 @@ pub use local_direct::{
 #[cfg(test)]
 mod tests;
 
-pub use source::{ApiKeyIdentity, RequestSource};
+pub use source::{normalize_client_ip, ApiKeyIdentity, RequestClientIp, RequestSource};
 pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64)> {
     let next = end.succ_opt()?;
     Some((clock::local_midnight_ms(start), clock::local_midnight_ms(next)))
@@ -199,6 +200,36 @@ fn account_names(
         }
     }
     Ok(names)
+}
+
+fn enrich_source_api_keys(sources: &mut Value) {
+    let keys = crate::server::core::api_keys::list();
+    let enrich = |rows: &mut Vec<Value>| {
+        for row in rows {
+            if row["source"] != "key" {
+                continue;
+            }
+            let entry = keys.iter().find(|key| Some(key.id.as_str()) == row["id"].as_str());
+            row["state"] = json!(match entry {
+                Some(key) if key.enabled => "enabled",
+                Some(_) => "disabled",
+                None => "deleted",
+            });
+            if let Some(key) = entry {
+                row["label"] = json!(key.name);
+            }
+        }
+    };
+    if let Some(rows) = sources.get_mut("apiKeys").and_then(Value::as_array_mut) {
+        enrich(rows);
+    }
+    if let Some(rows) = sources
+        .get_mut("clientDetail")
+        .and_then(|detail| detail.get_mut("apiKeys"))
+        .and_then(Value::as_array_mut)
+    {
+        enrich(rows);
+    }
 }
 
 use std::path::PathBuf;
@@ -729,38 +760,14 @@ impl RequestStats {
                     "buckets": buckets,
                 }))
             });
-        let client_models = client.and_then(|client_id| {
-            let start_day = NaiveDate::parse_from_str(start, "%Y-%m-%d").ok()?;
-            let end_day = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
-            let (from_ms, to_ms) = request_date_bounds(start_day, end_day)?;
-            let guard = self.guard();
-            self.with_conn(&guard, |conn| {
-                source_report::select_client_models(conn, from_ms, to_ms, client_id, origin_filter)
-            })
-        });
         let mut sources = source_report::source_summary(
             daily.as_ref(),
             start,
             end,
             api_key,
             client,
-            client_models.as_deref(),
         );
-        let keys = crate::server::core::api_keys::list();
-        let enrich_keys = |rows: &mut Vec<Value>| {
-            for row in rows {
-                if row["source"] != "key" { continue; }
-                let entry = keys.iter().find(|key| Some(key.id.as_str()) == row["id"].as_str());
-                row["state"] = json!(match entry { Some(key) if key.enabled => "enabled", Some(_) => "disabled", None => "deleted" });
-                if let Some(key) = entry { row["label"] = json!(key.name); }
-            }
-        };
-        if let Some(rows) = sources["apiKeys"].as_array_mut() {
-            enrich_keys(rows);
-        }
-        if let Some(rows) = sources["clientDetail"].get_mut("apiKeys").and_then(Value::as_array_mut) {
-            enrich_keys(rows);
-        }
+        enrich_source_api_keys(&mut sources);
         let pricing = crate::server::core::model_pricing::settings();
         let fx_snap = crate::server::core::model_pricing::fx::current_rate_soon();
         if let Some(target) = summary.as_object_mut() {
@@ -777,6 +784,62 @@ impl RequestStats {
             target.extend(sources.clone());
         }
         summary
+    }
+
+    /// 来源明细轻量视图（`GET /api/stats/summary?view=sourceDetail`）：
+    /// 仅读取按天聚合表并计算当前选中的 `clientDetail` / `apiKeyDetail`，
+    /// 跳过热力图、缓存窗口、24 小时明细与全量按日趋势，响应体约 1 KB。
+    pub fn usage_source_detail(
+        &self,
+        range: &str,
+        custom: Option<(NaiveDate, NaiveDate)>,
+        api_key: Option<&str>,
+        client: Option<&str>,
+        origin: Option<&str>,
+    ) -> Value {
+        let origin_filter = aggregate::normalize_origin_filter(origin);
+        let daily = {
+            let guard = self.guard();
+            self.with_conn(&guard, |conn| {
+                let has_local_direct = local_direct::has_local_direct_requests(conn);
+                match origin_filter {
+                    None => Ok(Arc::new(daily::select_daily_map(conn)?)),
+                    Some(origin_val) if !has_local_direct => {
+                        if origin_val == record::ORIGIN_GATEWAY {
+                            Ok(Arc::new(daily::select_daily_map(conn)?))
+                        } else {
+                            Ok(Arc::new(std::collections::BTreeMap::new()))
+                        }
+                    }
+                    Some(origin_val) => {
+                        let database = crate::server::db::query_cache_generation();
+                        self.origin_daily_cache.get_or_load(conn, database, origin_val)
+                    }
+                }
+            })
+        }
+        .unwrap_or_else(|| Arc::new(std::collections::BTreeMap::new()));
+
+        let range_norm = report::normalize_range(range);
+        let (start_date, end_date) = report::range_bounds(range_norm, daily.as_ref(), today(), custom);
+        let mut sources = source_report::source_detail_only(
+            daily.as_ref(),
+            &start_date,
+            &end_date,
+            api_key,
+            client,
+        );
+        enrich_source_api_keys(&mut sources);
+        let mut out = json!({
+            "range": range_norm,
+            "startDate": start_date,
+            "endDate": end_date,
+            "origin": origin_filter.unwrap_or("all"),
+        });
+        if let (Some(target), Some(sources)) = (out.as_object_mut(), sources.as_object()) {
+            target.extend(sources.clone());
+        }
+        out
     }
 
     /// 积分报表（`GET /api/stats/credits`）：按账号、按本地自然日给出**实测**的积分
@@ -896,16 +959,63 @@ impl RequestStats {
                     let (total, matched, running) = self.counts.read(&tx, version, &plan)?;
                     (total, matched, running, None)
                 };
+                let local_devices = {
+                    let ids: Vec<&str> = match &page_rows {
+                        PageRows::List(entries) => entries
+                            .iter()
+                            .filter(|row| row.origin == record::ORIGIN_LOCAL_DIRECT && !row.id.is_empty())
+                            .map(|row| row.id.as_str())
+                            .collect(),
+                        PageRows::Full(entries) => entries
+                            .iter()
+                            .filter(|entry| entry.origin == record::ORIGIN_LOCAL_DIRECT && !entry.id.is_empty())
+                            .map(|entry| entry.id.as_str())
+                            .collect(),
+                    };
+                    if ids.is_empty() {
+                        std::collections::HashMap::new()
+                    } else {
+                        local_direct::select_devices_by_request_ids(&tx, &ids)?
+                    }
+                };
                 tx.commit()?;
-                Ok((total, matched, running, summary, page_rows))
+                Ok((total, matched, running, summary, page_rows, local_devices))
             })
         };
-        let (total, matched, running, summary, page_rows) = loaded.unwrap_or((0, 0, 0, None, PageRows::Full(Vec::new())));
+        let (total, matched, running, summary, page_rows, local_devices) = loaded.unwrap_or((
+            0,
+            0,
+            0,
+            None,
+            PageRows::Full(Vec::new()),
+            std::collections::HashMap::new(),
+        ));
         let pricing = crate::server::core::model_pricing::settings();
         let fx_snap = crate::server::core::model_pricing::fx::current_rate_soon();
+        let attach_device = |mut value: Value, origin: &str, id: &str| {
+            if origin == record::ORIGIN_LOCAL_DIRECT {
+                if let Some((device_id, device_name)) = local_devices.get(id) {
+                    if let Some(object) = value.as_object_mut() {
+                        if !device_id.is_empty() {
+                            object.insert("deviceId".into(), Value::String(device_id.clone()));
+                        }
+                        if !device_name.is_empty() {
+                            object.insert("deviceName".into(), Value::String(device_name.clone()));
+                        }
+                    }
+                }
+            }
+            value
+        };
         let rows: Vec<Value> = match page_rows {
-            PageRows::List(entries) => entries.iter().map(|row| list_entry_json(row, &pricing)).collect(),
-            PageRows::Full(entries) => entries.iter().map(|entry| entry_json(entry, &pricing)).collect(),
+            PageRows::List(entries) => entries
+                .iter()
+                .map(|row| attach_device(list_entry_json(row, &pricing), &row.origin, &row.id))
+                .collect(),
+            PageRows::Full(entries) => entries
+                .iter()
+                .map(|entry| attach_device(entry_json(entry, &pricing), &entry.origin, &entry.id))
+                .collect(),
         };
         let mut response = json!({
             "entries": rows,
@@ -964,6 +1074,12 @@ impl RequestStats {
             object.insert("rowId".to_string(), json!(row_id));
             object.insert("detailsLoaded".to_string(), Value::Bool(true));
             if let Some(local_ref) = local_ref {
+                if !local_ref.device_id.is_empty() {
+                    object.insert("deviceId".to_string(), Value::String(local_ref.device_id.clone()));
+                }
+                if !local_ref.device_name.is_empty() {
+                    object.insert("deviceName".to_string(), Value::String(local_ref.device_name.clone()));
+                }
                 object.insert("localDirect".to_string(), json!({
                     "agentId": local_ref.agent_id,
                     "rootKind": local_ref.root_kind,
@@ -974,6 +1090,8 @@ impl RequestStats {
                     "responseId": local_ref.response_id,
                     "transcriptPath": local_ref.transcript_path,
                     "dbPath": local_ref.db_path,
+                    "deviceId": local_ref.device_id,
+                    "deviceName": local_ref.device_name,
                 }));
             }
         }
@@ -993,31 +1111,103 @@ impl RequestStats {
         if let Some(cached) = self.filters_cache.read_fast(database, requests) {
             return cached;
         }
+        enum LoadedFilters {
+            Cached(Value),
+            Raw {
+                external: i64,
+                dirty_gen: u64,
+                models: Vec<String>,
+                providers: Vec<String>,
+                sources: sql::RawSourceFilterOptions,
+            },
+        }
         let loaded = self.with_conn(&guard, |conn| {
-            self.filters_cache.read_or_compute(conn, database, requests, MAX_FILTER_OPTIONS, |conn| {
-                let (models, providers) = sql::select_filter_options(conn, MAX_FILTER_OPTIONS)?;
-                let mut sources = sql::source_filter_options(conn, MAX_FILTER_OPTIONS)?;
-                if let Some(clients) = sources["clients"].as_array_mut() {
-                    for client in clients {
-                        client["label"] = json!(crate::server::core::client::display_name(
-                            client["value"].as_str().unwrap_or(""),
-                            client["label"].as_str().unwrap_or(""),
-                        ));
-                    }
+            match self.filters_cache.check_or_ticket(conn, database, requests)? {
+                Ok(cached) => Ok(LoadedFilters::Cached(cached)),
+                Err((external, dirty_gen)) => {
+                    let (models, providers) = sql::select_filter_options(conn, MAX_FILTER_OPTIONS)?;
+                    let sources = sql::source_filter_options(conn, MAX_FILTER_OPTIONS)?;
+                    Ok(LoadedFilters::Raw {
+                        external,
+                        dirty_gen,
+                        models,
+                        providers,
+                        sources,
+                    })
                 }
+            }
+        });
+        match loaded {
+            Some(LoadedFilters::Cached(value)) => value,
+            Some(LoadedFilters::Raw {
+                external,
+                dirty_gen,
+                models,
+                providers,
+                sources,
+            }) => {
+                // 展示名解析可能触达插件身份映射与配置（内部也会读库），
+                // 必须在释放 Db 锁之后再执行，避免同线程重入数据库锁并缩短持锁时间。
+                let mut clients: Vec<Value> = sources
+                    .clients
+                    .into_iter()
+                    .filter(|(client, _)| !client.is_empty())
+                    .map(|(client, recorded)| {
+                        let fallback = if recorded.is_empty() {
+                            source_report::client_label(&client).to_string()
+                        } else {
+                            recorded
+                        };
+                        let label = crate::server::core::client::display_name(&client, &fallback);
+                        json!({ "value": client, "label": label })
+                    })
+                    .collect();
+                clients.push(json!({ "value": "", "label": "未记录客户端" }));
+                let configured_keys = sources
+                    .keys
+                    .iter()
+                    .any(|item| item.source == "key" && item.name.is_empty())
+                    .then(crate::server::core::api_keys::list);
+                let api_keys: Vec<Value> = sources
+                    .keys
+                    .into_iter()
+                    .map(|mut identity| {
+                        if identity.source == "key" && identity.name.is_empty() {
+                            if let Some(found) = configured_keys
+                                .as_deref()
+                                .and_then(|list| list.iter().find(|key| key.id == identity.id))
+                            {
+                                identity.name = found.name.clone();
+                            }
+                        }
+                        json!({
+                            "value": identity.filter_value(),
+                            "label": source_report::key_label(&identity),
+                        })
+                    })
+                    .collect();
                 let providers: Vec<Value> = providers
                     .into_iter()
                     .map(|id| json!({ "id": id, "label": provider_label(&id) }))
                     .collect();
-                Ok(json!({
+                let value = json!({
                     "models": models,
                     "providers": providers,
-                    "clients": sources["clients"],
-                    "apiKeys": sources["apiKeys"],
-                }))
-            })
-        });
-        loaded.unwrap_or_else(|| json!({ "models": [], "providers": [], "clients": [], "apiKeys": [] }))
+                    "clients": clients,
+                    "apiKeys": api_keys,
+                });
+                self.filters_cache.store(
+                    dirty_gen,
+                    external,
+                    database,
+                    requests,
+                    MAX_FILTER_OPTIONS,
+                    value.clone(),
+                );
+                value
+            }
+            None => json!({ "models": [], "providers": [], "clients": [], "apiKeys": [] }),
+        }
     }
 
     /// 存储概况（排障与报表页脚用）

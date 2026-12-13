@@ -113,11 +113,12 @@ impl LoginTaskState {
 }
 
 /// 登录代理选择只保存在私有上下文，不进入任务快照、响应或诊断输出。
-/// Some + source:direct 表示显式直连；None 表示旧入口没有提交代理选择。
+/// `direct == true` 表示显式直连；`config: Null, direct: false` 表示系统代理；None 表示旧入口没有提交代理选择。
 pub(crate) struct LoginProxySelection {
     pub(crate) config: Value,
     pub(crate) resolved: Value,
     pub(crate) selected: crate::server::core::proxies::chain::SelectedPath,
+    pub(crate) direct: bool,
 }
 
 struct LoginTaskContext {
@@ -850,7 +851,10 @@ impl LoginService {
             match poll {
                 Some(agent2api_provider_protocol::LoginPoll::Done { account }) => {
                     let outcome = match persist_plugin_login(&handle, adapter.as_ref(), &account) {
-                        Ok(Some(id)) => Ok(LoginCallbackSubmission::Completed(id)),
+                        Ok(Some(id)) => {
+                            logging::log("[Login]", &format!("{} 登录完成，账号已加入列表", adapter.label()));
+                            Ok(LoginCallbackSubmission::Completed(id))
+                        }
                         Ok(None) if handle.snapshot().canceled => Err(GatewayError::bad_request("登录已取消")),
                         Ok(None) => Ok(LoginCallbackSubmission::Completed(String::new())),
                         Err(error) => { finish_task_error(&handle, &error.message); Err(error) }
@@ -893,7 +897,10 @@ impl LoginService {
             let outcome = match result {
                 Ok(account_id) => {
                     match finish_adapter_login(&handle, &account_id) {
-                        Ok(true) => Ok(LoginCallbackSubmission::Completed(account_id)),
+                        Ok(true) => {
+                            logging::log("[Login]", &format!("{} 登录完成，账号已加入列表", adapter.label()));
+                            Ok(LoginCallbackSubmission::Completed(account_id))
+                        }
                         Ok(false) if handle.snapshot().canceled => Err(GatewayError::bad_request("登录已取消")),
                         Ok(false) => Ok(LoginCallbackSubmission::Completed(String::new())),
                         Err(error) => { finish_task_error(&handle, &error.message); Err(error) }
