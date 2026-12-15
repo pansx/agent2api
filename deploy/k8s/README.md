@@ -6,7 +6,7 @@
 | 项 | 值 |
 | --- | --- |
 | 命名空间 | `agent2api` |
-| 镜像 | `localhost:5000/agent2api:3.6.9-wb-fallback-20261214`（已导入目标节点） |
+| 镜像 | `localhost:5000/agent2api:3.6.10-wb-fallback-20261215`（已导入目标节点） |
 | 端口 | Service 3065 → NodePort 30665 |
 | 数据卷 | `agent2api-data`（2Gi，挂 `/data`） |
 | 调度节点 | `pansx-ubuntu`（局部卷绑节点） |
@@ -50,16 +50,16 @@ kubectl --context k3s-frps set image deploy/agent2api \
 RWO 卷 + SQLite，所以是 `Recreate` 策略：升级会短暂停服（数秒），不会出现两个
 Pod 同时开库。
 
-当前 3.6.9 补丁镜像从 `v3.6.9` 和本地 WorkBuddy 拒答回退补丁构建（补丁备份于 `data/agent2api-v3.6.9-workbuddy-fallback.patch`）。
+当前 3.6.10 补丁镜像从 `v3.6.10` 和本地 WorkBuddy 拒答回退补丁构建（补丁备份于 `data/agent2api-v3.6.10-workbuddy-fallback.patch`）。
 若更换节点或本地镜像丢失，可在保存归档的节点上执行：
 
 ```sh
-k3s ctr images import /var/lib/rancher/k3s/storage/agent2api-upgrade-3.6.9-20261214/agent2api-3.6.9-wb-fallback-20261214.tar
+k3s ctr images import /var/lib/rancher/k3s/storage/agent2api-upgrade-3.6.10-20261215/agent2api-3.6.10-wb-fallback-20261215.tar
 ```
 
-回滚到 3.6.6 补丁镜像时，可把 Deployment 镜像切回 `localhost:5000/agent2api:3.6.6-wb-fallback-20261210`，若数据库 schema 已升级需同步恢复升级前备份。
+回滚到 3.6.9 补丁镜像时，可把 Deployment 镜像切回 `localhost:5000/agent2api:3.6.9-wb-fallback-20261214`，若数据库 schema 已升级需同步恢复升级前备份。
 
-3.6.9 停机前数据备份位于 `/var/lib/rancher/k3s/storage/agent2api-upgrade-3.6.9-20261214/pre-upgrade-20261214/`。
+3.6.10 停机前数据备份位于 `/var/lib/rancher/k3s/storage/agent2api-upgrade-3.6.10-20261215/pre-upgrade-20261215/`。
 
 ## 与容器默认形态的差异
 
