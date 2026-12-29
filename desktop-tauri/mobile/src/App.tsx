@@ -1,5 +1,6 @@
-import { useEffect } from 'react'
-import { store, useStore } from './core/store'
+import { useEffect, useState } from 'react'
+import { serverIdentity } from './core/servers'
+import { store, useStore, type TabId } from './core/store'
 import { ConnectionBanner } from './ui/ConnectionBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
@@ -10,6 +11,7 @@ import { ChatView } from './views/ChatView'
 import { CheckinView } from './views/CheckinView'
 import { DashboardView } from './views/DashboardView'
 import { KeyEditorSheet, ModelMappingSheet, ModelTestSheet } from './views/ForwardingSheets'
+import { MobileBatchFingerprintSheet } from './views/MobileBatchFingerprintSheet'
 import { KeysView } from './views/KeysView'
 import { ModelsView } from './views/ModelsView'
 import { NavCustomizerSheet } from './views/NavCustomizerSheet'
@@ -24,6 +26,7 @@ import {
 } from './views/SettingsSheets'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
+import { PluginUpdatesSheet } from './views/PluginUpdatesSheet'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
@@ -43,9 +46,17 @@ function ActiveSheetHost() {
     case 'add-account':
       return <AddAccountSheet defaultProvider={sheet.defaultProvider} onClose={close} />
     case 'account-detail':
-      return <AccountDetailSheet account={sheet.account} onClose={close} />
+      return (
+        <AccountDetailSheet
+          account={sheet.account}
+          initialQuotaTab={sheet.initialQuotaTab}
+          onClose={close}
+        />
+      )
     case 'model-test':
-      return <ModelTestSheet model={sheet.model} onClose={close} />
+      return <ModelTestSheet model={sheet.model} initialMode={sheet.initialMode} onClose={close} />
+    case 'model-batch-fingerprint':
+      return <MobileBatchFingerprintSheet models={sheet.models} onClose={close} />
     case 'model-mappings':
       return <ModelMappingSheet onClose={close} />
     case 'key-editor':
@@ -64,6 +75,8 @@ function ActiveSheetHost() {
       return <NotificationSheet onClose={close} />
     case 'oauth':
       return <OauthSheet onClose={close} />
+    case 'plugin-updates':
+      return <PluginUpdatesSheet onClose={close} />
     case 'pricing':
       return (
         <PricingSheet
@@ -80,6 +93,17 @@ function ActiveSheetHost() {
 
 export function App() {
   const { tab, packaged, server, authLost } = useStore()
+  const serverKey = serverIdentity()
+  const [visitedTabs, setVisitedTabs] = useState<TabId[]>(() => [tab])
+
+  useEffect(() => {
+    setVisitedTabs([tab])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverKey, authLost])
+
+  useEffect(() => {
+    setVisitedTabs(prev => (prev.includes(tab) ? prev : [...prev, tab]))
+  }, [tab])
 
   useEffect(() => {
     if (server?.base) {
@@ -142,17 +166,54 @@ export function App() {
     )
   }
 
+  const renderTabPane = (id: TabId) => {
+    const active = tab === id
+    let content = null
+    switch (id) {
+      case 'dashboard':
+        content = <DashboardView active={active} />
+        break
+      case 'checkin':
+        content = <CheckinView active={active} />
+        break
+      case 'scheduled':
+        content = <ScheduledView active={active} />
+        break
+      case 'accounts':
+        content = <AccountsView active={active} />
+        break
+      case 'models':
+        content = <ModelsView active={active} />
+        break
+      case 'routing':
+        content = <RoutingView active={active} />
+        break
+      case 'keys':
+        content = <KeysView active={active} />
+        break
+      case 'chat':
+        content = <ChatView active={active} />
+        break
+      case 'settings':
+        content = <SettingsView active={active} />
+        break
+    }
+    return (
+      <div
+        key={`${serverKey}:${id}`}
+        className={`fc-tab-pane ${active ? 'is-active' : ''}`}
+        aria-hidden={!active}
+      >
+        {content}
+      </div>
+    )
+  }
+
+  const mountedTabs = visitedTabs.includes(tab) ? visitedTabs : [...visitedTabs, tab]
+
   return (
     <>
-      {tab === 'dashboard' ? <DashboardView /> : null}
-      {tab === 'checkin' ? <CheckinView /> : null}
-      {tab === 'scheduled' ? <ScheduledView /> : null}
-      {tab === 'accounts' ? <AccountsView /> : null}
-      {tab === 'models' ? <ModelsView /> : null}
-      {tab === 'routing' ? <RoutingView /> : null}
-      {tab === 'keys' ? <KeysView /> : null}
-      {tab === 'chat' ? <ChatView /> : null}
-      {tab === 'settings' ? <SettingsView /> : null}
+      {mountedTabs.map(renderTabPane)}
       <ConnectionBanner />
       <MobileClaimVerificationNotice />
       <MobileTaskCaptchaNotice />

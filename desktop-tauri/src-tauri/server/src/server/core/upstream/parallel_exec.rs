@@ -68,7 +68,7 @@ pub(super) async fn execute_single_target_for_parallel(
     let selected_model = target
         .account
         .as_ref()
-        .and_then(crate::server::core::routing_groups::candidate_model)
+        .and_then(crate::server::core::routing_groups::candidate_cache_model)
         .map(str::to_string)
         .unwrap_or_else(|| model.clone());
 
@@ -217,7 +217,7 @@ pub(super) async fn execute_single_target_for_parallel(
     branch_telemetry.note_quota_channel(target.account.as_ref());
     branch_telemetry.note_attempt(target.account_id.as_deref(), &attempt_account, provider_id);
     branch_telemetry.note_attempt_started(provider_id, &attempt_account);
-    branch_telemetry.note_attempt_proxy(target.proxy.as_ref());
+    branch_telemetry.note_attempt_proxy(target.proxy.as_ref(), target.proxy.is_none() && !direct);
     if let Some(notice) = target.proxy_notice.as_deref() {
         branch_telemetry.note_attempt_notice(notice);
     }
@@ -262,15 +262,16 @@ pub(super) async fn execute_single_target_for_parallel(
                 })?;
                 if ctx.direct_model.is_none() {
                     let requested = model_of(ctx.body);
-                    let candidate = target
+                    let wire = match target
                         .account
                         .as_ref()
-                        .and_then(crate::server::core::routing_groups::candidate_model);
-                    let wire = match candidate {
-                        Some(model) => crate::server::core::providers::catalog::direct_wire_target_for_provider(
-                            model,
-                            provider_id,
-                        ),
+                        .and_then(|account| {
+                            crate::server::core::routing_groups::candidate_wire_target(
+                                account,
+                                provider_id,
+                            )
+                        }) {
+                        Some(wire) => wire,
                         None => crate::server::core::providers::catalog::wire_target_for_provider(
                             &requested,
                             provider_id,
@@ -417,7 +418,7 @@ pub(super) async fn execute_single_target_for_parallel(
                 "并发发送 POST {} model={} provider={provider_id} 出口={}",
                 plan.url,
                 model_label,
-                describe_proxy(target.proxy.as_ref()),
+                describe_proxy(target.proxy.as_ref(), target.proxy.is_none() && !direct),
             ),
         );
         let transport = TransportRequest {
@@ -501,14 +502,15 @@ pub(super) async fn execute_single_target_for_parallel(
                                 .await
                         {
                             branch_telemetry
-                                .note_attempt_retry("登录凭证已刷新，在原账号重试一次", Some(401), 0);
+                                .note_attempt_retry("登录凭证已刷新，在原账号重试一次", Some(401), 0, Some(&failure.error.message));
                             session = fresh;
                             continue;
                         }
                     } else if let Err(refresh_error) = &refresh_result {
                         crate::server::core::blocking::in_place(|| {
-                            crate::server::core::credential_maintenance::note_refresh_failure(
+                            crate::server::core::credential_maintenance::note_refresh_failure_for(
                                 &service.store,
+                                Some(provider_id),
                                 &account_id,
                                 refresh_before,
                                 refresh_error,

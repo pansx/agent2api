@@ -106,29 +106,44 @@ pub fn is_domestic_cn_provider(provider_id: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if matches!(
-        preset.as_str(),
-        "beichen"
-            | "glm-cn"
-            | "minimax-cn"
-            | "volcengine-ark"
-            | "alicode"
-            | "xiaomi-tokenplan"
-            | "moonshot-cn"
-            | "stepfun-cn"
-            | "tencent-tokenhub-cn"
-            | "siliconflow-cn"
-            | "sensenova"
-    ) {
-        return true;
-    }
-
     let base_url = custom
         .get("baseUrl")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    is_domestic_cn_custom_meta(&preset, &base_url)
+}
+
+fn is_domestic_cn_custom_meta(preset: &str, base_url: &str) -> bool {
+    if matches!(
+        preset,
+        "beichen"
+            | "glm-cn"
+            | "minimax-cn"
+            | "volcengine-ark"
+            | "volcengine-ark-payg"
+            | "alicode"
+            | "alitp-cn"
+            | "dashscope-cn"
+            | "xiaomi-tokenplan"
+            | "moonshot-cn"
+            | "kimi-code"
+            | "stepfun-cn"
+            | "step-plan-cn"
+            | "tencent-tokenhub-cn"
+            | "tencent-tokenplan-cn"
+            | "siliconflow-cn"
+            | "sensenova"
+            | "modelscope-api"
+            | "xfyun-spark"
+            | "huawei-maas"
+            | "gitee-ai"
+            | "infini-ai"
+    ) {
+        return true;
+    }
+
     if base_url.is_empty() {
         return false;
     }
@@ -138,6 +153,7 @@ pub fn is_domestic_cn_provider(provider_id: &str) -> bool {
         ".moonshot.cn",
         ".volces.com",
         "dashscope.aliyuncs.com",
+        "token-plan.cn-",
         "token-plan-cn.xiaomimimo.com",
         ".lkeap.cloud.tencent.com",
         "tokenhub.tencentmaas.com",
@@ -147,6 +163,12 @@ pub fn is_domestic_cn_provider(provider_id: &str) -> bool {
         "qianfan.baidubce.com",
         "spark-api-open.xf-yun.com",
         "maas-api.cn-",
+        "api.kimi.com",
+        "api-inference.modelscope.cn",
+        "modelarts-maas.com",
+        "ai.gitee.com",
+        "api.moark.com",
+        "cloud.infini-ai.com",
     ]
     .iter()
     .any(|domain| base_url.contains(domain))
@@ -171,4 +193,49 @@ pub fn lookup(model_id: &str, peak_provider_hint: Option<&str>) -> Option<ModelP
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_domestic_cn_custom_meta;
+
+    #[test]
+    fn domestic_cn_token_plan_presets_and_endpoints_are_recognized() {
+        assert!(is_domestic_cn_custom_meta("alitp-cn", ""));
+        assert!(is_domestic_cn_custom_meta("tencent-tokenplan-cn", ""));
+        assert!(is_domestic_cn_custom_meta(
+            "",
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+        ));
+        assert!(is_domestic_cn_custom_meta(
+            "",
+            "https://tokenhub.tencentmaas.com/plan/v3"
+        ));
+        assert!(!is_domestic_cn_custom_meta(
+            "alitp-intl",
+            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+        ));
+        assert!(!is_domestic_cn_custom_meta(
+            "tencent-tokenhub",
+            "https://tokenhub-intl.tencentmaas.com/plan/v3"
+        ));
+        assert!(is_domestic_cn_custom_meta("volcengine-ark-payg", ""));
+        assert!(is_domestic_cn_custom_meta("dashscope-cn", ""));
+        assert!(is_domestic_cn_custom_meta("step-plan-cn", ""));
+        assert!(is_domestic_cn_custom_meta("kimi-code", ""));
+        assert!(is_domestic_cn_custom_meta("modelscope-api", ""));
+        assert!(is_domestic_cn_custom_meta("xfyun-spark", ""));
+        assert!(is_domestic_cn_custom_meta("huawei-maas", ""));
+        assert!(is_domestic_cn_custom_meta("gitee-ai", ""));
+        assert!(is_domestic_cn_custom_meta("infini-ai", ""));
+        assert!(is_domestic_cn_custom_meta("", "https://api.kimi.com/coding"));
+        assert!(is_domestic_cn_custom_meta("", "https://api-inference.modelscope.cn/v1"));
+        assert!(is_domestic_cn_custom_meta("", "https://api.modelarts-maas.com/openai/v1"));
+        assert!(is_domestic_cn_custom_meta("", "https://ai.gitee.com/v1"));
+        assert!(is_domestic_cn_custom_meta("", "https://cloud.infini-ai.com/maas/v1"));
+        assert!(!is_domestic_cn_custom_meta("step-plan", "https://api.stepfun.ai/step_plan/v1"));
+        assert!(!is_domestic_cn_custom_meta("vertex-ai", "https://aiplatform.googleapis.com/v1/publishers/google"));
+        assert!(!is_domestic_cn_custom_meta("vercel-ai", "https://ai-gateway.vercel.sh/v1"));
+        assert!(!is_domestic_cn_custom_meta("cloudflare-ai", ""));
+    }
 }

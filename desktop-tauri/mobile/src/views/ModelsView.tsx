@@ -1,7 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  fetchCustomProviders,
-  fetchManageModels,
   refreshModelsCatalog,
   saveCustomProviderModels,
   setModelEnabled,
@@ -9,12 +7,28 @@ import {
   type ManageModel,
   type ManageView,
 } from '../core/api'
-import { copyText, providerDisplayName, syncProviderLabels } from '../core/format'
+import { copyText, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
-import { formatUnitPrice, isExplicitFreePrice, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
+import {
+  fingerprintVerdictMeta,
+  isFingerprintStale,
+  isNonChatModel,
+  loadPersistedFingerprints,
+  useFingerprintBankBuiltAt,
+  useLastFingerprint,
+} from '../core/model-fingerprint'
+import { formatUnitPrice, isExplicitFreePrice, pricingSourceLabel, usePricingDisplay } from '../core/pricing'
+import {
+  getCachedModels,
+  isModelsCacheFresh,
+  loadCachedModels,
+  subscribePageCache,
+  updateCachedModels,
+} from '../core/page-cache'
 import { serverIdentity } from '../core/servers'
 import { store, useStore } from '../core/store'
 import {
+  CommonCard,
   CommonScaffold,
   CommonSwitch,
   EmptyBlock,
@@ -70,55 +84,94 @@ function buildCustomManageModels(providers: CustomProviderRecord[]): ManageModel
   return result
 }
 
-export function ModelsView() {
-  const { server, revision, navTabs } = useStore()
+function ModelFingerprintBadge({
+  model,
+  onOpen,
+}: {
+  model: ManageModel
+  onOpen: () => void
+}) {
+  const modelId = model.id || model.name || ''
+  const provider = model.provider || ''
+  const badge = useLastFingerprint(provider, modelId)
+  const bankBuiltAt = useFingerprintBankBuiltAt()
+  if (!badge) return null
+  const meta = fingerprintVerdictMeta(badge.verdict)
+  const stale = isFingerprintStale(badge, bankBuiltAt)
+  const prob = typeof badge.probability === 'number' ? ` ${Math.round(badge.probability * 100)}%` : ''
+  return (
+    <button
+      type='button'
+      className='fc-fp-chip-btn'
+      title={
+        stale
+          ? t('指纹参考库已更新，当前仍保留旧标记，可按需重新探测以刷新。')
+          : (badge.summary || meta.label)
+      }
+      onClick={onOpen}
+    >
+      <TonalChip tone={meta.tone}>
+        {meta.label}{prob}{stale ? ' *' : ''}
+      </TonalChip>
+    </button>
+  )
+}
+
+export function ModelsView({ active = true }: { active?: boolean }) {
+  const { server, refreshSeq, navTabs } = useStore()
   const pricing = usePricingDisplay()
-  const [manage, setManage] = useState<ManageView | null>(null)
-  const [customProviders, setCustomProviders] = useState<CustomProviderRecord[]>([])
+  const [manage, setManage] = useState<ManageView | null>(() => getCachedModels()?.manage ?? null)
+  const [customProviders, setCustomProviders] = useState<CustomProviderRecord[]>(
+    () => getCachedModels()?.customProviders ?? [],
+  )
+  const [loading, setLoading] = useState(() => !getCachedModels() && Boolean(server?.base))
   const [keyword, setKeyword] = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE)
 
-  const loadModels = async (signal?: AbortSignal) => {
+  useEffect(() => {
+    return subscribePageCache(() => {
+      const cached = getCachedModels()
+      if (cached) {
+        setManage(cached.manage)
+        setCustomProviders(cached.customProviders)
+      }
+    })
+  }, [])
+
+  const loadModels = useCallback(async (force = false) => {
     const id = serverIdentity()
-    if (!server?.base) return
+    if (!server?.base) {
+      setLoading(false)
+      return
+    }
+    const cached = getCachedModels()
+    if (cached) {
+      setManage(cached.manage)
+      setCustomProviders(cached.customProviders)
+    }
+    if (!force && isModelsCacheFresh()) {
+      setLoading(false)
+      return
+    }
+    setLoading(true)
     try {
-      const [res, customRes] = await Promise.all([
-        fetchManageModels(signal),
-        fetchCustomProviders(signal).catch(() => ({ providers: [] as CustomProviderRecord[] })),
-      ])
+      const bundle = await loadCachedModels({ force })
+      void loadPersistedFingerprints(force)
       if (serverIdentity() !== id) return
-      const customs = Array.isArray(customRes?.providers) ? customRes.providers : []
-      syncProviderLabels([
-        ...(res.providers || []),
-        ...customs.map(cp => ({ provider: cp.id, providerLabel: cp.name || cp.id })),
-      ])
-      const extra = res as {
-        pricingSettings?: {
-          currency?: 'usd' | 'cny'
-          fx?: { rate: number; updatedAt: number; stale: boolean; fallback: boolean }
-        }
-      }
-      if (extra?.pricingSettings) {
-        syncPricingDisplay({
-          currency: extra.pricingSettings.currency,
-          exchangeRate: extra.pricingSettings.fx?.rate,
-          fx: extra.pricingSettings.fx,
-        })
-      }
-      setManage(res)
-      setCustomProviders(customs)
+      setManage(bundle.manage)
+      setCustomProviders(bundle.customProviders)
     } catch {
       /* ignore */
+    } finally {
+      if (serverIdentity() === id) setLoading(false)
     }
-  }
+  }, [server?.base])
 
   useEffect(() => {
-    const ac = new AbortController()
-    void loadModels(ac.signal)
-    return () => ac.abort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revision, server?.base])
+    if (!active || !server?.base) return
+    void loadModels(false)
+  }, [active, refreshSeq, server?.base, loadModels])
 
   const models = useMemo(
     () => [...(manage?.models || []), ...buildCustomManageModels(customProviders)],
@@ -149,7 +202,7 @@ export function ModelsView() {
     try {
       await refreshModelsCatalog()
       store.toast(t('模型目录已刷新'), 'success')
-      await loadModels()
+      await loadModels(true)
       void store.refresh(true)
     } catch (err) {
       store.toast(err instanceof Error ? err.message : t('刷新目录失败'), 'danger')
@@ -217,12 +270,16 @@ export function ModelsView() {
           mappings: nextMappings,
         })
         if (res?.provider) {
-          setCustomProviders(prev => prev.map(cp => (cp.id === provider ? res.provider! : cp)))
+          setCustomProviders(prev => {
+            const nextList = prev.map(cp => (cp.id === provider ? res.provider! : cp))
+            updateCachedModels({ customProviders: nextList })
+            return nextList
+          })
         }
         store.toast(next ? t('已启用模型 {id}', { id }) : t('已停用模型 {id}', { id }), 'success')
       } catch (err) {
         store.toast(err instanceof Error ? err.message : t('修改模型状态失败'), 'danger')
-        void loadModels()
+        void loadModels(true)
       }
       return
     }
@@ -239,12 +296,14 @@ export function ModelsView() {
     try {
       const updated = await setModelEnabled({ id, provider, enabled: next })
       if (updated && typeof updated === 'object' && 'models' in updated) {
-        setManage(updated as ManageView)
+        const nextManage = updated as ManageView
+        setManage(nextManage)
+        updateCachedModels({ manage: nextManage })
       }
       store.toast(next ? t('已启用模型 {id}', { id }) : t('已停用模型 {id}', { id }), 'success')
     } catch (err) {
       store.toast(err instanceof Error ? err.message : t('修改模型状态失败'), 'danger')
-      void loadModels()
+      void loadModels(true)
     }
   }
 
@@ -260,26 +319,49 @@ export function ModelsView() {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
+          gap: 8,
           padding: '0 4px',
           fontSize: 12.5,
           color: 'var(--fc-text-secondary)',
         }}
       >
         <span>{t('共 {n} 个模型', { n: filteredModels.length })}</span>
-        <button
-          type='button'
-          style={{
-            border: 'none',
-            background: 'transparent',
-            color: 'var(--fc-primary)',
-            fontWeight: 600,
-            cursor: 'pointer',
-            padding: 0,
-          }}
-          onClick={() => store.openSheet({ kind: 'model-mappings' })}
-        >
-          {t('别名映射 ({n})', { n: manage?.mappings?.length || 0 })} →
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {filteredModels.some(m => !isNonChatModel(m)) ? (
+            <button
+              type='button'
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--fc-primary)',
+                fontWeight: 600,
+                cursor: 'pointer',
+                padding: 0,
+              }}
+              onClick={() => store.openSheet({ kind: 'model-batch-fingerprint', models: filteredModels })}
+            >
+              <GlyphIcon name='fingerprint' size={14} />
+              <span>{t('批量指纹')}</span>
+            </button>
+          ) : null}
+          <button
+            type='button'
+            style={{
+              border: 'none',
+              background: 'transparent',
+              color: 'var(--fc-primary)',
+              fontWeight: 600,
+              cursor: 'pointer',
+              padding: 0,
+            }}
+            onClick={() => store.openSheet({ kind: 'model-mappings' })}
+          >
+            {t('别名映射 ({n})', { n: manage?.mappings?.length || 0 })} →
+          </button>
+        </div>
       </div>
     </>
   )
@@ -304,13 +386,21 @@ export function ModelsView() {
           <TonalIconButton
             icon='refresh'
             disabled={refreshing}
+            spinning={refreshing || loading}
             onClick={handleRefreshCatalog}
             title={t('刷新模型目录')}
           />
         </>
       }
     >
-      {filteredModels.length === 0 ? (
+      {!manage && loading ? (
+        <CommonCard>
+          <div className='fc-inline-loading'>
+            <span className='fc-inline-spinner' aria-hidden='true' />
+            <span>{t('正在加载模型列表…')}</span>
+          </div>
+        </CommonCard>
+      ) : filteredModels.length === 0 ? (
         <EmptyBlock
           icon='cube'
           title={models.length === 0 ? t('暂无可管理模型') : t('没有找到匹配的模型')}
@@ -391,8 +481,16 @@ export function ModelsView() {
                   {m.supports_embeddings || m.kind === 'embedding' ? <TonalChip tone='primary'>{t('嵌入')}</TonalChip> : null}
                   {m.supports_rerank || m.kind === 'rerank' ? <TonalChip tone='primary'>{t('重排')}</TonalChip> : null}
                   {m.supports_decisions || m.kind === 'decision' ? <TonalChip tone='primary'>{t('决策')}</TonalChip> : null}
+                  {m.kind === 'speech' ? <TonalChip tone='primary'>{t('语音')}</TonalChip> : null}
+                  {m.kind === 'transcription' ? <TonalChip tone='primary'>{t('转写')}</TonalChip> : null}
+                  {!isNonChatModel(m) ? (
+                    <ModelFingerprintBadge
+                      model={m}
+                      onOpen={() => store.openSheet({ kind: 'model-test', model: m, initialMode: 'fingerprint' })}
+                    />
+                  ) : null}
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <button
                     type='button'
                     className='fc-btn is-sm is-pill'
@@ -404,10 +502,20 @@ export function ModelsView() {
                     <GlyphIcon name='copy' size={13} />
                     <span>{t('复制')}</span>
                   </button>
+                  {!isNonChatModel(m) ? (
+                    <button
+                      type='button'
+                      className='fc-btn is-sm is-pill'
+                      onClick={() => store.openSheet({ kind: 'model-test', model: m, initialMode: 'fingerprint' })}
+                    >
+                      <GlyphIcon name='fingerprint' size={13} />
+                      <span>{t('指纹')}</span>
+                    </button>
+                  ) : null}
                   <button
                     type='button'
                     className='fc-btn is-tonal is-sm is-pill'
-                    onClick={() => store.openSheet({ kind: 'model-test', model: m })}
+                    onClick={() => store.openSheet({ kind: 'model-test', model: m, initialMode: 'connectivity' })}
                   >
                     <GlyphIcon name='bolt' size={13} />
                     <span>{t('测试')}</span>

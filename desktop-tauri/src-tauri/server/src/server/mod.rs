@@ -154,6 +154,7 @@ mod shutdown;
 pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
 pub use shutdown::ServerHandle;
 mod panel_captcha;
+mod plugin_captcha;
 pub mod request_stats;
 mod static_files;
 pub mod trusted_proxies;
@@ -408,17 +409,8 @@ impl ServerState {
         // 回答之后（见 `core::assistant_sessions` 的模块头）。
         core::assistant_sessions::install(db.clone());
         core::assistant_images::install(db.clone());
-        // 定时签到的「签到范围」一次性补齐：把加入版本晚于配置里那一版的家补进
-        // 每条条目的范围（用户的期望是 OfficeAce 果办 / CodeArts 默认开启）。
-        // 放在这里是因为它要读写配置快照（`config::init` 已在上方就位），且必须早于
-        // 第一次 `/api/checkin-schedules` —— 界面读到的就该是补过的清单。
-        // 只补一次：版本写上去之后，用户取消勾选就真的生效了。
-        if core::checkin_schedules::extend_providers_once() {
-            logging::console_line(
-                "[Checkin]",
-                "已把新加入的签到提供商补进定时条目的签到范围",
-            );
-        }
+        // 定时签到的「签到范围」一次性补齐统一由插件加载/热切换完成时触发
+        // （`checkin_schedules::extend_plugin_providers_once`），不再依赖内置常量表。
         // 每账号的「限制器」（余额 / Token 规则列表）：Token 周期消耗的窗口
         // 聚合读同一个库（schema v9 的聚合索引），装句柄即可 —— 事实表的刷新
         // 由 usage_query 的心跳循环驱动（见 limiter 模块头）。
@@ -534,7 +526,9 @@ impl ServerState {
         // 的 RPC 缓存在这里首次填充），于是首个 `/v1/models` 请求不必等一次 RPC。
         // 必须在上面那次 `install` 之后 —— 账号库先就绪，插件才能读到记录。
         core::providers::adapter::restore_cached_catalogs();
-        let upstream = UpstreamService::new(store.clone(), auth.clone());
+        let drain_cutoff = tokio_util::sync::CancellationToken::new();
+        let upstream = UpstreamService::new(store.clone(), auth.clone())
+            .with_shutdown(drain_cutoff.clone());
 
         // ── 定时签到与软件更新（切片 6）──────────────────────────
         // 两者都是进程级句柄（同 config / logging 的模式）：
@@ -627,7 +621,7 @@ impl ServerState {
             advertisements: core::advertisements::AdvertisementCache::new(db.clone()),
             docs: core::docs::DocsCache::new(db.clone()),
             panel_events_stop: tokio_util::sync::CancellationToken::new(),
-            drain_cutoff: tokio_util::sync::CancellationToken::new(),
+            drain_cutoff,
             db,
             upgrade_pending: Arc::new(AtomicBool::new(upgrade_pending)),
             startup_maintenance: Arc::new(AtomicBool::new(false)),

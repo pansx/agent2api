@@ -11,7 +11,7 @@ import { useRoutingCanvasActivity } from './routing-canvas-activity'
 import { RoutingProviderCard } from './routing-provider-card'
 import { RoutingPriorityDialog, RoutingPriorityRow } from './routing-priority-dialog'
 import { routingAccountSections, routingCollapsedSections, useRoutingExpansion } from './routing-account-sections'
-import { RouteIcon, stickyLabel, strategyLabel } from './routing-ui'
+import { RouteIcon, busyPolicyLabel, stickyLabel, strategyLabel } from './routing-ui'
 import { draftDirty, type RoutingEditorState } from './routing-editor-state'
 import { RoutingLegacyAccountsDialog, type useRoutingAccounts } from './routing-accounts'
 import { bridge, errorMessage, host, notify, type RouteAccountOrderMode, type RouteProfile, type RoutingWorkspace } from './routing-types'
@@ -228,11 +228,23 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, refresh
               options={[...(scope ? [['__inherit', t('继承全局：{value}', { value: stickyLabel(workspace.globalSettings?.routingSticky) })] as [string, string]] : []),
                 ['auto', t('自动')], ['session', t('会话内')], ['turn', t('每轮')], ['off', t('已停用')]]}
               onChange={value => mutate(next => { next.sticky = value === '__inherit' ? undefined : value })} /></div>
+            <div className='routing-rule-field routing-rule-wide'><Label>{t('主力满载')}</Label><RoutingSelect label={t('主力满载')} value={profile.busyPolicy || '__inherit'} disabled={locked}
+              options={[...(scope ? [['__inherit', t('继承全局：{value}', { value: busyPolicyLabel(workspace.globalSettings?.routingBusyPolicy) })] as [string, string]] : []),
+                ['switch', t('立即切换空闲')], ['queue_primary', t('优先主力排队')]]}
+              onChange={value => mutate(next => { next.busyPolicy = value === '__inherit' ? undefined : value })} /></div>
             {!globalAccounts ? <div className='routing-rule-field routing-rule-wide'><Label>{t('参与方式')}</Label><RoutingSelect label={t('参与方式')} value={profile.providerScope || 'all'} disabled={locked}
               options={[['all', t('全部自动参与')], ['selected', t('仅加入的参与')]]} onChange={value => mutate(next => {
                 next.providerScope = value === 'all' ? 'all' : 'selected'; next.providers = allProviders; next.disabledProviders = excluded
               })} /></div> : null}
           </div>
+          {(() => {
+            const effectiveBusy = profile.busyPolicy || workspace.globalSettings?.routingBusyPolicy || workspace.settings.routingBusyPolicy || 'switch'
+            const effectiveStrategy = profile.strategy || workspace.globalSettings?.routingStrategy || workspace.settings.routingStrategy || 'order'
+            if (effectiveBusy !== 'queue_primary') return null
+            return <p className='routing-config-note'>{effectiveStrategy === 'rotate'
+              ? t('当前为负载均衡，优先主力排队仅在顺序优先或家内轮询下生效。')
+              : t('主力并发或速率满载时先按到达顺序排队，队满、超时或故障时再切换备用。')}</p>
+          })()}
           {!globalAccounts ? <p className='routing-config-note'>{profile.providerScope === 'all' ? t('新增提供商自动参与；移出本路由的不会自动加回。') : t('只有加入的提供商参与，新增提供商需要手动加入。')}</p> : null}
           {!scope ? <RoutingModelFilter value={modelFilter.model} models={workspace.models} lastUsed={workspace.modelLastUsed} disabled={disabled} onChange={modelFilter.setModel} /> : null}
           <RoutingPriorityRow
@@ -244,9 +256,9 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, refresh
           />
           {globalAccounts ? <TooltipProvider delay={180}><div className='routing-protection-summary routing-prefix-row'>
             <RouteIcon name='plugins' size={14} />
-            <span className='routing-prefix-label'>{t('供应商前缀模型名')}</span>
+            <span className='routing-prefix-label'>{t('供应商后缀模型名')}</span>
             <Tooltip>
-              <TooltipTrigger render={<button type='button' className='routing-help-trigger' aria-label={t('供应商前缀模型名')} />}>
+              <TooltipTrigger render={<button type='button' className='routing-help-trigger' aria-label={t('供应商后缀模型名')} />}>
                 <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.9' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
                   <circle cx='12' cy='12' r='9' />
                   <path d='M9.5 9.2a2.5 2.5 0 0 1 4.8.8c0 1.6-2.3 2-2.3 3.2' />
@@ -254,14 +266,14 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, refresh
                 </svg>
               </TooltipTrigger>
               <TooltipContent variant='plain' side='top' sideOffset={6}>
-                <p className='routing-prefix-tip'>{t('开启后，模型列表会额外输出「供应商名/模型名」格式，用于按供应商定向调用（原有不带前缀的模型名仍保留）。')}</p>
+                <p className='routing-prefix-tip'>{t('开启后，模型列表会额外输出「模型名/供应商名」格式并按模型名排序，用于按供应商定向调用（原有不带后缀的模型名仍保留，并兼容旧的「供应商名/模型名」调用）。')}</p>
               </TooltipContent>
             </Tooltip>
             <Switch
               className='routing-prefix-switch'
               checked={Boolean(workspace.settings.providerPrefixedModels)}
               disabled={editor.busy || prefixBusy}
-              aria-label={t('供应商前缀模型名')}
+              aria-label={t('供应商后缀模型名')}
               onCheckedChange={async checked => {
                 setPrefixBusy(true)
                 try {

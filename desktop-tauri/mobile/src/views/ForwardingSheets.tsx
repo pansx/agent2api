@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   createKey,
   fetchKeys,
-  fetchManageModels,
   removeModelMapping,
   resetKeyUsage,
   saveModelMapping,
@@ -21,7 +20,19 @@ import {
   ModelTestImageParams,
   ModelTestImageResults,
 } from './ModelTestImageView'
+import { readApiKey } from '../core/client'
 import { formatDuration, providerDisplayName } from '../core/format'
+import { t } from '../core/i18n'
+import {
+  fetchModelAccessKeys,
+  isNonChatModel,
+  modelApiKeyAllowsTest,
+  modelApiKeyLabel,
+  readRememberedModelTestKeyId,
+  saveRememberedModelTestKeyId,
+  type ModelApiKey,
+} from '../core/model-fingerprint'
+import { getCachedModels, loadCachedModels, updateCachedModels } from '../core/page-cache'
 import { serverIdentity } from '../core/servers'
 import { store } from '../core/store'
 import {
@@ -32,10 +43,12 @@ import {
   RecordCard,
   SearchField,
   SectionHeader,
+  SegmentedControl,
   TonalChip,
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
-import { PickerSheet, type PickerOption } from '../ui/pickers'
+import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { ModelFingerprintPanel } from './ModelFingerprintPanel'
 
 type ProtocolType =
   | 'chat_completions'
@@ -48,6 +61,8 @@ type ProtocolType =
   | 'rerank'
   | 'decisions'
   | 'systemone'
+  | 'tts'
+  | 'transcription'
 
 const PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
   { id: 'chat_completions', label: 'OpenAI Chat' },
@@ -69,13 +84,23 @@ const DECISION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string
   { id: 'systemone', label: 'System One' },
 ]
 
+const TTS_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'tts', label: 'Speech' },
+]
+
+const TRANSCRIPTION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'transcription', label: 'Transcription' },
+]
+
 /* ─── 1. 在线模型测试抽屉 ────────────────────────────────── */
 
 export function ModelTestSheet({
   model,
+  initialMode = 'connectivity',
   onClose,
 }: {
   model: ManageModel
+  initialMode?: 'connectivity' | 'fingerprint'
   onClose: () => void
 }) {
   const modelId = model.id || model.name || ''
@@ -93,19 +118,49 @@ export function ModelTestSheet({
   const isEmbedding = model.kind === 'embedding' || model.supports_embeddings === true
   const isRerank = model.kind === 'rerank' || model.supports_rerank === true
   const isDecision = model.kind === 'decision' || model.supports_decisions === true
+  const isTts = model.kind === 'speech' || model.effectiveProtocol === 'tts' || model.effectiveProtocol === 'gemini_tts'
+  const isTranscription = model.kind === 'transcription' || model.effectiveProtocol === 'transcription'
+  const isNonChat = isNonChatModel(model)
+  const [mode, setMode] = useState<'connectivity' | 'fingerprint'>(() =>
+    !isNonChat && initialMode === 'fingerprint' ? 'fingerprint' : 'connectivity',
+  )
+  const [apiKeys, setApiKeys] = useState<ModelApiKey[]>([])
+  const [apiKeyId, setApiKeyId] = useState(() => readRememberedModelTestKeyId())
+  const [keysLoading, setKeysLoading] = useState(true)
+  const [keyPickerOpen, setKeyPickerOpen] = useState(false)
   const imageProtocolOptions: ReadonlyArray<{ id: ProtocolType; label: string }> = [
     ...(supportsImageGen ? [{ id: 'images_generations' as const, label: '图片生成' }] : []),
     ...(supportsImageEdit ? [{ id: 'images_edits' as const, label: '图片编辑' }] : []),
   ]
   const initialProtocol: ProtocolType = isImage
     ? (supportsImageGen ? 'images_generations' : 'images_edits')
-    : isEmbedding ? 'embeddings' : isRerank ? 'rerank' : isDecision ? 'decisions' : 'chat_completions'
+    : isEmbedding
+      ? 'embeddings'
+      : isRerank
+        ? 'rerank'
+        : isDecision
+          ? 'decisions'
+          : isTts
+            ? 'tts'
+            : isTranscription
+              ? 'transcription'
+              : 'chat_completions'
   const defaultPromptFor = (proto: ProtocolType): string => (
     proto === 'images_generations'
       ? DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT
       : proto === 'images_edits'
         ? DEFAULT_MOBILE_IMAGE_EDIT_PROMPT
-        : isEmbedding ? '你好' : isRerank ? '人工智能' : isDecision ? '订单破损，请尽快退款' : '你好，请用一句话回答1+1等于几？'
+        : isEmbedding
+          ? '你好'
+          : isRerank
+            ? '人工智能'
+            : isDecision
+              ? '订单破损，请尽快退款'
+              : isTts
+                ? '你好，这是一次语音合成连通性测试。'
+                : isTranscription
+                  ? ''
+                  : '你好，请用一句话回答1+1等于几？'
   )
   const [protocol, setProtocol] = useState<ProtocolType>(() => initialProtocol)
   const [prompt, setPrompt] = useState(() => defaultPromptFor(initialProtocol))
@@ -116,12 +171,73 @@ export function ModelTestSheet({
   const isImageEdit = isImage && protocol === 'images_edits'
 
   useEffect(() => {
+    setMode(!isNonChat && initialMode === 'fingerprint' ? 'fingerprint' : 'connectivity')
     setProtocol(initialProtocol)
     setPrompt(defaultPromptFor(initialProtocol))
     setImageSize('')
     setRefImages([])
     setResult(null)
-  }, [modelId, provider, initialProtocol])
+  }, [modelId, provider, initialProtocol, initialMode, isNonChat])
+
+  useEffect(() => {
+    const ac = new AbortController()
+    setKeysLoading(true)
+    fetchModelAccessKeys(ac.signal)
+      .then(list => {
+        if (ac.signal.aborted) return
+        setApiKeys(list)
+        setApiKeyId(prev => {
+          if (prev && list.some(k => k.id === prev)) return prev
+          const allowedFirst = list.find(k => modelApiKeyAllowsTest(k, modelId, provider))?.id
+          const chosen = allowedFirst || list[0]?.id || ''
+          if (chosen) saveRememberedModelTestKeyId(chosen)
+          return chosen
+        })
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!ac.signal.aborted) setKeysLoading(false)
+      })
+    return () => ac.abort()
+  }, [modelId, provider])
+
+  const selectedKey = useMemo(
+    () => apiKeys.find(item => item.id === apiKeyId) || null,
+    [apiKeys, apiKeyId],
+  )
+  const keyAllowed = Boolean(selectedKey && modelApiKeyAllowsTest(selectedKey, modelId, provider))
+  const hasFallbackKey = !apiKeys.length && Boolean(readApiKey())
+  const keyOptions: PickerOption[] = useMemo(
+    () => apiKeys.map(k => ({ value: k.id, label: modelApiKeyLabel(k) })),
+    [apiKeys],
+  )
+  const apiKeyField = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
+        {t('API Key')}
+      </span>
+      <PickerTrigger
+        valueLabel={
+          selectedKey
+            ? modelApiKeyLabel(selectedKey)
+            : keysLoading
+              ? t('正在读取 API Key…')
+              : hasFallbackKey
+                ? t('当前登录 API Key')
+                : ''
+        }
+        placeholder={t('请选择 API Key')}
+        disabled={keysLoading || !apiKeys.length}
+        onClick={() => setKeyPickerOpen(true)}
+        ariaLabel={t('API Key')}
+      />
+      {selectedKey && !keyAllowed ? (
+        <span style={{ fontSize: 12, color: 'var(--fc-danger)' }}>
+          {t('所选 API Key 无权调用此模型或提供商')}
+        </span>
+      ) : null}
+    </div>
+  )
 
   const handleProtocolChange = (next: ProtocolType) => {
     const prevDefault = defaultPromptFor(protocol)
@@ -133,8 +249,16 @@ export function ModelTestSheet({
 
   const handleRunTest = async () => {
     if (!modelId || !provider || busy || imageUnavailable) return
+    if (!selectedKey && !hasFallbackKey) {
+      store.toast(t('请先选择一把 API Key'), 'danger')
+      return
+    }
+    if (selectedKey && !keyAllowed) {
+      store.toast(t('所选 API Key 无权调用此模型或提供商'), 'danger')
+      return
+    }
     if (isImageEdit && !refImages.length) {
-      store.toast('图片编辑需要至少选择 1 张参考图', 'danger')
+      store.toast(t('图片编辑需要至少选择 1 张参考图'), 'danger')
       return
     }
     setBusy(true)
@@ -148,20 +272,27 @@ export function ModelTestSheet({
             ? 'rerank'
             : isDecision
               ? (protocol === 'systemone' ? 'systemone' : 'decisions')
-              : protocol
-      const res = await testModelOnline({
-        provider,
-        model: modelId,
-        prompt: prompt.trim() || defaultPromptFor(effectiveProtocol),
-        protocol: effectiveProtocol,
-        ...(isImage && imageSize ? { size: imageSize } : {}),
-        ...(effectiveProtocol === 'images_edits' ? { images: refImages } : {}),
-      })
+              : isTts
+                ? 'tts'
+                : isTranscription
+                  ? 'transcription'
+                  : protocol
+      const res = await testModelOnline(
+        {
+          provider,
+          model: modelId,
+          prompt: prompt.trim() || defaultPromptFor(effectiveProtocol),
+          protocol: effectiveProtocol,
+          ...(isImage && imageSize ? { size: imageSize } : {}),
+          ...(effectiveProtocol === 'images_edits' ? { images: refImages } : {}),
+        },
+        selectedKey?.key ? { apiKey: selectedKey.key } : undefined,
+      )
       setResult(res)
     } catch (err) {
       setResult({
         ok: false,
-        error: err instanceof Error ? err.message : '请求失败',
+        error: err instanceof Error ? err.message : t('请求失败'),
       })
     } finally {
       setBusy(false)
@@ -172,9 +303,14 @@ export function ModelTestSheet({
   const durationMs = result?.durationMs ?? result?.duration_ms
   const accountLabel = result?.accountName || result?.account_name || result?.accountId || result?.account_id
   const succeeded = Boolean(result && !result.error && (result.ok || result.success || result.reply || result.content || images.length > 0))
+  const effectiveMode = isNonChat ? 'connectivity' : mode
 
   return (
-    <BottomSheet open title='在线模型连通测试' onClose={onClose}>
+    <BottomSheet
+      open
+      title={effectiveMode === 'fingerprint' ? t('模型指纹检测') : t('在线模型连通测试')}
+      onClose={onClose}
+    >
       <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <ProviderAvatar provider={provider} label={model.providerLabel} size={42} />
@@ -197,121 +333,187 @@ export function ModelTestSheet({
           </div>
         </div>
 
-        {!imageUnavailable ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
-              调用协议
-            </span>
-            <ConnectedButtonGroup
-              inCard
-              options={
-                isImage
-                  ? imageProtocolOptions
-                  : isEmbedding ? EMBEDDING_PROTOCOL_OPTIONS : isRerank ? RERANK_PROTOCOL_OPTIONS : isDecision ? DECISION_PROTOCOL_OPTIONS : PROTOCOL_OPTIONS
-              }
-              value={protocol}
-              onChange={handleProtocolChange}
-            />
-          </div>
-        ) : (
-          <div className='fc-inner-block' style={{ color: 'var(--fc-danger)', fontSize: 12.5 }}>
-            该提供商当前未启用图片生成或图片编辑通道，请检查并更新提供商插件。
-          </div>
-        )}
-
-        <textarea
-          className='fc-textarea'
-          rows={2}
-          value={prompt}
-          onChange={e => setPrompt(e.target.value)}
-          placeholder={
-            isImage
-              ? (isImageEdit ? '输入图片编辑指令…' : '输入生图提示词…')
-              : isEmbedding ? '输入测试文本…' : isRerank ? '输入测试查询语句…' : isDecision ? '输入待评估材料…' : '输入测试提示词…'
-          }
-        />
-
-        {isImage && !imageUnavailable ? (
-          <ModelTestImageParams
-            editing={isImageEdit}
-            size={imageSize}
-            onSizeChange={setImageSize}
-            images={refImages}
-            onImagesChange={setRefImages}
+        {!isNonChat ? (
+          <SegmentedControl
+            inCard
+            options={[
+              { id: 'connectivity', label: t('连通性测试') },
+              { id: 'fingerprint', label: t('指纹检测') },
+            ]}
+            value={effectiveMode}
+            onChange={setMode}
           />
         ) : null}
-
-        <button
-          type='button'
-          className='fc-btn is-primary'
-          disabled={busy || imageUnavailable || (isImageEdit && !refImages.length)}
-          onClick={handleRunTest}
-        >
-          <GlyphIcon name='bolt' size={16} />
-          <span>{busy ? (isImage ? '正在等待上游出图…' : '正在请求上游模型…') : '发送测试请求'}</span>
-        </button>
       </CommonCard>
 
-      {result ? (
-        <CommonCard>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 14, fontWeight: 700 }}>测试结果</span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              {durationMs !== undefined ? (
-                <TonalChip>{formatDuration(durationMs)}</TonalChip>
+      {effectiveMode === 'fingerprint' ? (
+        <ModelFingerprintPanel
+          model={model}
+          selectedKey={selectedKey}
+          keyAllowed={keyAllowed}
+          hasFallbackKey={hasFallbackKey}
+          apiKeyField={apiKeyField}
+        />
+      ) : (
+        <>
+          <CommonCard>
+            {apiKeyField}
+
+            {!imageUnavailable ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
+                  {t('调用协议')}
+                </span>
+                <ConnectedButtonGroup
+                  inCard
+                  options={
+                    isImage
+                      ? imageProtocolOptions
+                      : isEmbedding
+                        ? EMBEDDING_PROTOCOL_OPTIONS
+                        : isRerank
+                          ? RERANK_PROTOCOL_OPTIONS
+                          : isDecision
+                            ? DECISION_PROTOCOL_OPTIONS
+                            : isTts
+                              ? TTS_PROTOCOL_OPTIONS
+                              : isTranscription
+                                ? TRANSCRIPTION_PROTOCOL_OPTIONS
+                                : PROTOCOL_OPTIONS
+                  }
+                  value={protocol}
+                  onChange={handleProtocolChange}
+                />
+              </div>
+            ) : (
+              <div className='fc-inner-block' style={{ color: 'var(--fc-danger)', fontSize: 12.5 }}>
+                {t('该提供商当前未启用图片生成或图片编辑通道，请检查并更新提供商插件。')}
+              </div>
+            )}
+
+            <textarea
+              className='fc-textarea'
+              rows={2}
+              value={prompt}
+              onChange={e => setPrompt(e.target.value)}
+              placeholder={
+                isImage
+                  ? (isImageEdit ? t('输入图片编辑指令…') : t('输入生图提示词…'))
+                  : isEmbedding
+                    ? t('输入测试文本…')
+                    : isRerank
+                      ? t('输入测试查询语句…')
+                      : isDecision
+                        ? t('输入待评估材料…')
+                        : isTts
+                          ? t('输入待合成文本…')
+                          : isTranscription
+                            ? t('留空即可，将自动上传内置短测试音频…')
+                            : t('输入测试提示词…')
+              }
+            />
+
+            {isImage && !imageUnavailable ? (
+              <ModelTestImageParams
+                editing={isImageEdit}
+                size={imageSize}
+                onSizeChange={setImageSize}
+                images={refImages}
+                onImagesChange={setRefImages}
+              />
+            ) : null}
+
+            <button
+              type='button'
+              className='fc-btn is-primary'
+              disabled={
+                busy
+                || imageUnavailable
+                || (!selectedKey && !hasFallbackKey)
+                || (Boolean(selectedKey) && !keyAllowed)
+                || (isImageEdit && !refImages.length)
+              }
+              onClick={handleRunTest}
+            >
+              <GlyphIcon name='bolt' size={16} />
+              <span>{busy ? (isImage ? t('正在等待上游出图…') : t('正在请求上游模型…')) : t('发送测试请求')}</span>
+            </button>
+          </CommonCard>
+
+          {result ? (
+            <CommonCard>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontSize: 14, fontWeight: 700 }}>{t('测试结果')}</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {durationMs !== undefined ? (
+                    <TonalChip>{formatDuration(durationMs)}</TonalChip>
+                  ) : null}
+                  <TonalChip tone={succeeded ? 'success' : 'danger'}>
+                    {succeeded ? t('连通正常') : t('调用失败')}
+                  </TonalChip>
+                </div>
+              </div>
+
+              {accountLabel ? (
+                <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+                  {t('命中账号：{account}', { account: accountLabel })}
+                </div>
               ) : null}
-              <TonalChip tone={succeeded ? 'success' : 'danger'}>
-                {succeeded ? '连通正常' : '调用失败'}
-              </TonalChip>
-            </div>
-          </div>
 
-          {accountLabel ? (
-            <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-              命中账号：{accountLabel}
-            </div>
-          ) : null}
+              {result.error ? (
+                <div
+                  className='fc-inner-block'
+                  style={{ color: 'var(--fc-danger)', fontSize: 13, wordBreak: 'break-word' }}
+                >
+                  {result.error}
+                </div>
+              ) : null}
 
-          {result.error ? (
-            <div
-              className='fc-inner-block'
-              style={{ color: 'var(--fc-danger)', fontSize: 13, wordBreak: 'break-word' }}
-            >
-              {result.error}
-            </div>
-          ) : null}
+              {result.reasoning ? (
+                <div
+                  className='fc-inner-block'
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--fc-text-secondary)',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {t('思考过程：')}{result.reasoning}
+                </div>
+              ) : null}
 
-          {result.reasoning ? (
-            <div
-              className='fc-inner-block'
-              style={{
-                fontSize: 12.5,
-                color: 'var(--fc-text-secondary)',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-              }}
-            >
-              思考过程：{result.reasoning}
-            </div>
+              {images.length > 0 ? (
+                <ModelTestImageResults images={images} />
+              ) : result.reply || result.content ? (
+                <div
+                  className='fc-inner-block'
+                  style={{
+                    fontSize: 13.5,
+                    color: 'var(--fc-text)',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {result.reply || result.content}
+                </div>
+              ) : null}
+            </CommonCard>
           ) : null}
+        </>
+      )}
 
-          {images.length > 0 ? (
-            <ModelTestImageResults images={images} />
-          ) : result.reply || result.content ? (
-            <div
-              className='fc-inner-block'
-              style={{
-                fontSize: 13.5,
-                color: 'var(--fc-text)',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-              }}
-            >
-              {result.reply || result.content}
-            </div>
-          ) : null}
-        </CommonCard>
-      ) : null}
+      <PickerSheet
+        open={keyPickerOpen}
+        title={t('选择 API Key')}
+        options={keyOptions}
+        value={apiKeyId}
+        onSelect={next => {
+          setApiKeyId(next)
+          saveRememberedModelTestKeyId(next)
+        }}
+        onClose={() => setKeyPickerOpen(false)}
+      />
     </BottomSheet>
   )
 }
@@ -319,17 +521,19 @@ export function ModelTestSheet({
 /* ─── 2. 模型别名映射抽屉 ────────────────────────────────── */
 
 export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
-  const [mappings, setMappings] = useState<ManageMapping[]>([])
-  const [models, setModels] = useState<ManageModel[]>([])
+  const initialManage = getCachedModels()?.manage
+  const [mappings, setMappings] = useState<ManageMapping[]>(() => initialManage?.mappings || [])
+  const [models, setModels] = useState<ManageModel[]>(() => initialManage?.models || [])
   const [alias, setAlias] = useState('')
-  const [target, setTarget] = useState('')
+  const [target, setTarget] = useState(() => initialManage?.models?.[0]?.id || '')
   const [mapSearch, setMapSearch] = useState('')
   const [targetPickerOpen, setTargetPickerOpen] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const reload = async () => {
     try {
-      const view = await fetchManageModels()
+      const bundle = await loadCachedModels()
+      const view = bundle.manage
       setMappings(view.mappings || [])
       setModels(view.models || [])
       if (!target && view.models?.[0]?.id) {
@@ -358,6 +562,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         create: true,
       })
       setMappings(updated.mappings || [])
+      updateCachedModels({ manage: updated })
       setAlias('')
       store.toast('已添加模型别名映射', 'success')
       void store.refresh(true)
@@ -378,6 +583,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         provider: m.provider,
       })
       setMappings(updated.mappings || [])
+      updateCachedModels({ manage: updated })
       store.toast('已移除映射', 'success')
       void store.refresh(true)
     } catch (err) {

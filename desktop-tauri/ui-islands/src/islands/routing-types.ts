@@ -7,6 +7,7 @@ export type RouteProviderScope = 'all' | 'selected'
 export type RouteMemberAccountScope = 'all' | 'selected'
 export type RouteAccountOrderMode = 'followGroup' | 'manual'
 export type RoutePriority = 'sticky' | 'consumption'
+export type RouteBusyPolicy = 'switch' | 'queue_primary'
 
 export type RouteProfile = {
   providerScope?: RouteProviderScope
@@ -18,11 +19,12 @@ export type RouteProfile = {
   strategy?: string
   sticky?: string
   priority?: string
+  busyPolicy?: string
 }
 export type RouteMember = { id: string; provider: string; model: string; included: boolean; accountScope?: RouteMemberAccountScope; accounts: string[]; excludedAccounts?: string[]; accountOrderMode?: RouteAccountOrderMode }
 export type RouteModelMatcher = { mode: 'exact' | 'prefix' | 'suffix' | 'contains'; pattern: string }
-export type RouteGroup = { id: string; name: string; model: string; description: string; ownedBy?: string; matchers?: RouteModelMatcher[]; strategy: string; sticky: string; priority?: string; members: RouteMember[] }
-export type RouteModelChoice = { provider: string; providerLabel: string; model: string; name: string; accountCount: number; enabled?: boolean;
+export type RouteGroup = { id: string; name: string; model: string; description: string; ownedBy?: string; matchers?: RouteModelMatcher[]; strategy: string; sticky: string; priority?: string; busyPolicy?: string; members: RouteMember[] }
+export type RouteModelChoice = { provider: string; providerLabel: string; model: string; name: string; accountCount: number; enabled?: boolean; isAlias?: boolean; targetModel?: string; reasoning?: string; serviceTier?: string;
   capabilities: { supportsToolCall?: boolean | null; supportsImages?: boolean | null; supportsVideo?: boolean | null; supportsReasoning?: boolean | null; maxInputTokens?: number | null; maxOutputTokens?: number | null } }
 export type RouteGroups = { groups: Array<{ group: RouteGroup; revision: string }>; newRevision: string; catalog: RouteModelChoice[] }
 export type RoutePreviewInput = { model: string; group?: RouteGroup; profile?: RouteProfile; global?: boolean; needs?: { tools?: boolean; images?: boolean; video?: boolean }; failFirst?: boolean }
@@ -32,6 +34,8 @@ export type RouteEntry = {
   candidateId?: string
   memberId?: string | null
   model?: string | null
+  memberModel?: string | null
+  targetModel?: string | null
   id: string
   name: string
   provider: string
@@ -45,6 +49,8 @@ export type RouteDecision = {
   strategy?: string
   sticky?: string
   priority?: string
+  busyPolicy?: string
+  primaryBusyQueued?: boolean
   stickyHit?: boolean
   picked?: string
   pickedCandidate?: string
@@ -52,7 +58,7 @@ export type RouteDecision = {
   stickyId?: string
   sessionId?: string
   sessionSource?: string
-  configSnapshot?: { groupId?: string; groupName?: string; members?: Array<Omit<RouteMember, 'accounts'> & { accountCount: number }>; capturedAt: number; scope: string; strategy: string; sticky: string; priority?: string; providerScope?: RouteProviderScope; accountCount?: number; providerCount?: number }
+  configSnapshot?: { groupId?: string; groupName?: string; members?: Array<Omit<RouteMember, 'accounts'> & { accountCount: number }>; capturedAt: number; scope: string; strategy: string; sticky: string; priority?: string; busyPolicy?: string; providerScope?: RouteProviderScope; accountCount?: number; providerCount?: number }
   orderedTotal?: number
   blockedTotal?: number
   queuedTotal?: number
@@ -61,6 +67,7 @@ export type RouteDecision = {
   blocked?: RouteEntry[]
   localQueueWaitMs?: number
   localQueueReason?: string
+  localQueueOutcome?: string
   parallel?: {
     enabled?: boolean
     targetKey?: string
@@ -80,6 +87,7 @@ export type RouteSettings = {
   routingStrategy: string
   routingSticky: string
   routingPriority?: string
+  routingBusyPolicy?: string
   routingFailoverBackoff: boolean
   routingSink: boolean
   routingBreakerEnabled: boolean
@@ -102,7 +110,7 @@ export type RoutingWorkspace = {
   providers: Array<{ id: string; label: string; accountCount: number; custom: boolean; available: boolean }>
   accounts: AccountRecord[]
   sorting: AccountSorting
-  queue: { strategy: string; sticky: string; priority?: string; pickedId: string; ordered: RouteEntry[]; blocked: RouteEntry[]; lastRequestModel?: string }
+  queue: { strategy: string; sticky: string; priority?: string; busyPolicy?: string; pickedId: string; ordered: RouteEntry[]; blocked: RouteEntry[]; lastRequestModel?: string }
   settings: RouteSettings
   globalSettings?: RouteSettings
   revision?: string
@@ -150,7 +158,7 @@ export type RouteAttempt = {
   parallelBatch?: string
   parallelOutcome?: 'winner' | 'cancelled' | 'failed'
   errorPolicy?: import('../../../ui-shared/routing-errors-types').ErrorPolicyRecord
-  retries?: Array<{ reason?: string; status?: number | null; delayMs?: number }>
+  retries?: Array<{ reason?: string; status?: number | null; delayMs?: number; error?: string | null }>
 }
 export type ReplayRow = {
   traceKey?: string
@@ -283,10 +291,28 @@ export type RoutingHost = {
   wbUnits?: { formatTokens?(value: unknown): string }
 }
 export const host = () => window as unknown as RoutingHost
+const workspaceInflight = new Map<string, Promise<RoutingWorkspaceResponse>>()
+const wrappedBridges = new WeakMap<RoutingBridge, RoutingBridge>()
 export function bridge(): RoutingBridge {
   const api = host().workbuddyDesktop
   if (!api?.getRoutingWorkspace) throw new Error(t('路由接口不可用，请确认网关与界面已更新'))
-  return api
+  const cached = wrappedBridges.get(api)
+  if (cached) return cached
+  const getRoutingWorkspace = ((model?: string, options?: { rev?: string }) => {
+    const key = `${model ?? ''}\0${options?.rev ?? ''}`
+    const existing = workspaceInflight.get(key)
+    if (existing) return existing
+    const pending = (options ? api.getRoutingWorkspace(model, options) : api.getRoutingWorkspace(model))
+      .finally(() => {
+        if (workspaceInflight.get(key) === pending) workspaceInflight.delete(key)
+      })
+    workspaceInflight.set(key, pending)
+    return pending
+  }) as RoutingBridge['getRoutingWorkspace']
+  const wrapped: RoutingBridge = Object.create(api)
+  wrapped.getRoutingWorkspace = getRoutingWorkspace
+  wrappedBridges.set(api, wrapped)
+  return wrapped
 }
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error)
 export function notify(message: string, kind = 'ok'): void { host().wbShell?.toast(message, kind) }

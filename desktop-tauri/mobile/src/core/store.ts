@@ -18,13 +18,23 @@ import {
   UNITS_EVENT,
   type UnitsPreference,
 } from './units'
-import { clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
+import { apiCall, clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
 import {
   beginInitialConnecting,
   isNetworkEverConnected,
   setNetworkHandlers,
   syncNetworkTarget,
 } from './network'
+import { resetMobileFingerprintStore } from './model-fingerprint'
+import {
+  configurePageCacheBridge,
+  markMobilePageCacheStale,
+  resetMobilePageCache,
+  scheduleMobilePreload,
+  syncKeysCacheTimestamp,
+} from './page-cache'
+import { getCachedGatewayUpdate, type GatewayUpdateInfo } from './gateway-updater'
+import { countUpdatableFromPluginsPayload } from './plugin-updater'
 import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
 import {
   activeServer,
@@ -58,8 +68,9 @@ const NAV_TABS_KEY = 'agent2api.mobile.navTabs'
 export type SheetState =
   | { kind: 'servers' }
   | { kind: 'add-account'; defaultProvider?: string }
-  | { kind: 'account-detail'; account: Account }
-  | { kind: 'model-test'; model: ManageModel }
+  | { kind: 'account-detail'; account: Account; initialQuotaTab?: 'windows' | 'models' }
+  | { kind: 'model-test'; model: ManageModel; initialMode?: 'connectivity' | 'fingerprint' }
+  | { kind: 'model-batch-fingerprint'; models: ManageModel[] }
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
   | { kind: 'requests' }
@@ -70,6 +81,7 @@ export type SheetState =
   | { kind: 'password' }
   | { kind: 'notifications' }
   | { kind: 'oauth' }
+  | { kind: 'plugin-updates' }
   | { kind: 'pricing'; provider?: string; model?: string; pricing?: import('./pricing').ModelPricingInfo | null }
   | null
 
@@ -97,8 +109,11 @@ export type AppState = {
   sessionError: string
   authLost: 'login' | 'key' | null
   mobileUpdate: MobileUpdateInfo | null
+  gatewayUpdate: GatewayUpdateInfo | null
+  pluginUpdateCount: number
   toasts: ToastItem[]
   revision: number
+  refreshSeq: number
 }
 
 const THEME_KEY = 'workbuddy-desktop-theme'
@@ -189,8 +204,11 @@ let state: AppState = {
   sessionError: '',
   authLost: null,
   mobileUpdate: null,
+  gatewayUpdate: null,
+  pluginUpdateCount: 0,
   toasts: [],
   revision: 0,
+  refreshSeq: 0,
 }
 
 const listeners = new Set<() => void>()
@@ -272,6 +290,15 @@ export const store = {
     patchState({ mobileUpdate })
   },
 
+  setGatewayUpdate(gatewayUpdate: GatewayUpdateInfo | null): void {
+    patchState({ gatewayUpdate })
+  },
+
+  setPluginUpdateCount(pluginUpdateCount: number): void {
+    const next = Number.isFinite(pluginUpdateCount) ? Math.max(0, Math.floor(pluginUpdateCount)) : 0
+    if (next !== state.pluginUpdateCount) patchState({ pluginUpdateCount: next })
+  },
+
   getKeysMutationSeq(): number {
     return keysMutationSeq
   },
@@ -291,6 +318,7 @@ export const store = {
       keysMutationSeq += 1
     }
     if (keysData?.providers) syncProviderLabels(keysData.providers)
+    syncKeysCacheTimestamp(Boolean(keysData))
     patchState({ keysData })
   },
 
@@ -312,6 +340,8 @@ export const store = {
   selectServer(id: string): void {
     setActiveServer(id)
     keysMutationSeq += 1
+    resetMobilePageCache()
+    resetMobileFingerprintStore()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       server: activeServer(),
@@ -321,11 +351,13 @@ export const store = {
       sessionError: '',
       authLost: null,
       mobileUpdate: null,
+      gatewayUpdate: null,
+      pluginUpdateCount: 0,
     })
     void store.refresh(true)
   },
 
-  upsertServer(input: { id?: string; name?: string; base: string }, makeActive = true): ServerEntry {
+  upsertServer(input: { id?: string; name?: string; base: string; entryPath?: string }, makeActive = true): ServerEntry {
     const prevIdentity = serverIdentity()
     const entry = saveServer(input)
     if (makeActive) {
@@ -339,6 +371,8 @@ export const store = {
     }
     if (targetChanged) {
       keysMutationSeq += 1
+      resetMobilePageCache()
+      resetMobileFingerprintStore()
     }
     patchState({
       server: nextServer,
@@ -348,6 +382,7 @@ export const store = {
             sessionError: '',
             authLost: null,
             mobileUpdate: null,
+            ...(targetChanged ? { gatewayUpdate: null, pluginUpdateCount: 0 } : {}),
           }
         : {}),
       ...(targetChanged
@@ -367,6 +402,8 @@ export const store = {
   deleteServer(id: string): void {
     removeServer(id)
     keysMutationSeq += 1
+    resetMobilePageCache()
+    resetMobileFingerprintStore()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       server: activeServer(),
@@ -376,6 +413,8 @@ export const store = {
       sessionError: '',
       authLost: null,
       mobileUpdate: null,
+      gatewayUpdate: null,
+      pluginUpdateCount: 0,
     })
     if (activeServer()) {
       void store.refresh(true)
@@ -386,6 +425,8 @@ export const store = {
     clearPanelAuth()
     storeApiKey('')
     keysMutationSeq += 1
+    resetMobilePageCache()
+    resetMobileFingerprintStore()
     patchState({
       authLost: 'login',
       session: null,
@@ -421,6 +462,7 @@ export const store = {
 
     const hadSession = Boolean(state.session)
     const hadError = Boolean(state.sessionError)
+    const refreshStartedAt = Date.now()
     const cachedIcons = state.session?.providerIcons
     const iconsRev = cachedIcons ? state.session?.providerIconsRev : undefined
 
@@ -444,13 +486,26 @@ export const store = {
             }
           : payload
       syncProviderLabels(mergedPayload.accounts?.providers)
+      if (Array.isArray(mergedPayload.models)) {
+        syncProviderLabels(
+          mergedPayload.models
+            .filter(item => item?.provider && item?.providerLabel)
+            .map(item => ({ provider: item.provider, providerLabel: item.providerLabel })),
+        )
+      }
+      if (hadSession || hadError) {
+        markMobilePageCacheStale(refreshStartedAt)
+      }
       patchState({
         session: mergedPayload,
         loading: false,
         sessionError: '',
         authLost: null,
-        ...(hadSession || hadError ? { revision: state.revision + 1 } : {}),
+        ...(hadSession || hadError
+          ? { revision: state.revision + 1, refreshSeq: state.refreshSeq + 1 }
+          : {}),
       })
+      scheduleMobilePreload(identity)
       void fetchGatewayConfig(controller.signal)
         .then(cfg => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
@@ -467,6 +522,26 @@ export const store = {
           if (syncProviderLabels(res?.providers)) {
             patchState({})
           }
+        })
+        .catch(() => {})
+      void apiCall<import('../../../ui-shared/plugins').PluginsPayload>(
+        '/api/plugins?scope=installed&icons=url',
+        { signal: controller.signal },
+      )
+        .then(res => {
+          if (serverIdentity() !== identity || controller.signal.aborted) return
+          const changedPacks = syncProviderLabels(res?.packs)
+          const changedScripts = syncProviderLabels(res?.scripts?.packages)
+          const nextCount = countUpdatableFromPluginsPayload(res)
+          if (changedPacks || changedScripts || nextCount !== state.pluginUpdateCount) {
+            patchState({ pluginUpdateCount: nextCount })
+          }
+        })
+        .catch(() => {})
+      void getCachedGatewayUpdate(controller.signal)
+        .then(info => {
+          if (serverIdentity() !== identity || controller.signal.aborted || !info) return
+          patchState({ gatewayUpdate: info })
         })
         .catch(() => {})
       if (state.packaged) {
@@ -495,6 +570,14 @@ export const store = {
 
 setAuthLostHandler(mode => {
   store.setAuthLost(mode)
+})
+
+configurePageCacheBridge({
+  getNavTabs: () => state.navTabs,
+  isAuthLost: () => Boolean(state.authLost),
+  getKeysData: () => state.keysData,
+  getKeysMutationSeq: () => keysMutationSeq,
+  setKeysData: (keysData, options) => store.setKeysData(keysData, options),
 })
 
 setNetworkHandlers({

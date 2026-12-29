@@ -75,14 +75,17 @@ use crate::server::core::key_scope::KeyScope;
 use crate::server::core::protocol::{anthropic, gemini, responses};
 use crate::server::core::upstream::ProxyOverride;
 use crate::server::core::providers::{catalog, images as image_models};
-use crate::server::core::upstream::aggregate::aggregate_frame_stream;
-use crate::server::core::upstream::cancellation;
+use crate::server::core::upstream::aggregate::{
+    aggregate_frame_stream_with_delta, StreamDeltaEvent,
+};
+use crate::server::core::upstream::cancellation::{self, CancelToken};
 use crate::server::core::upstream::sse::FramePolicy;
 use crate::server::core::upstream::usage::RequestTelemetry;
 use crate::server::core::upstream::{ForwardOutcome, ForwardRequest};
 use crate::server::errors;
 use crate::server::http::{ok_json, parse_body};
 use crate::server::logging;
+use crate::server::request_stats::RequestSource;
 use crate::server::ServerState;
 
 use super::disconnect_guard::DisconnectGuard;
@@ -98,7 +101,7 @@ pub const DEFAULT_TEST_PROMPT: &str = "你好";
 /// 与 OmniProxy 的 `MAX_TEST_PROMPT_LENGTH` 同值：测试不是聊天，一段超长提示词
 /// 既没有意义（结论还是「通不通」），又可能把上游的限额 / 风控额度一次烧掉。
 const MAX_PROMPT_CHARS: usize = 4000;
-/// 单次测试的默认总预算（含等上游首帧与聚合完整段回答），对话、指纹探针与图片模型统一为 180 秒。
+/// 单次测试的默认总预算（含等上游首帧与聚合完整段回答），对话、指纹探针与图片模型统一为 360 秒。
 ///
 /// 为什么测试要有自己的上界（而生产请求没有）：生产请求的等待由客户端自己决定
 /// （它随时能断开），而测试是**弹窗里的一次等待** —— 没有上界时，一个上游卡住
@@ -106,7 +109,9 @@ const MAX_PROMPT_CHARS: usize = 4000;
 ///
 /// 桌面壳（`src/gateway.rs`）与远端传输层（`src/remote/transport.rs`）会按本次请求的
 /// `timeout_secs` 额外留出 15 秒缓冲，确保后端先返回清晰的「测试超时」而不是传输层报错。
-const DEFAULT_TEST_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_TEST_TIMEOUT_SECS: u64 = 360;
+/// 语音合成测试的默认提示词（一段短句，够验证「连得通、拿得到音频」）。
+const DEFAULT_TEST_TTS_PROMPT: &str = "你好，这是一次语音合成连通性测试。";
 const MIN_TEST_TIMEOUT_SECS: u64 = 10;
 const MAX_TEST_TIMEOUT_SECS: u64 = 600;
 const TEST_TIMEOUT: Duration = Duration::from_secs(DEFAULT_TEST_TIMEOUT_SECS);
@@ -124,6 +129,8 @@ enum TestProtocol {
     Rerank,
     Decisions,
     SystemOne,
+    Tts,
+    Transcription,
 }
 
 impl TestProtocol {
@@ -143,8 +150,11 @@ impl TestProtocol {
             "rerank" | "reranks" | "cohere_rerank" => Ok(Self::Rerank),
             "decisions" | "decision" | "openai_decisions" => Ok(Self::Decisions),
             "systemone" | "system_one" | "system-one" => Ok(Self::SystemOne),
+            "tts" | "speech" | "audio_speech" | "audio/speech" | "gemini_tts" => Ok(Self::Tts),
+            "transcription" | "transcriptions" | "asr" | "stt" | "audio_transcription"
+            | "audio_transcriptions" | "audio/transcriptions" => Ok(Self::Transcription),
             other => Err(format!(
-                "不支持的测试协议 {other}（可选 chat_completions / responses / anthropic / gemini / images_generations / images_edits / embeddings / rerank / decisions / systemone）"
+                "不支持的测试协议 {other}（可选 chat_completions / responses / anthropic / gemini / images_generations / images_edits / embeddings / rerank / decisions / systemone / tts / transcription）"
             )),
         }
     }
@@ -161,6 +171,8 @@ impl TestProtocol {
             Self::Rerank => "rerank",
             Self::Decisions => "decisions",
             Self::SystemOne => "systemone",
+            Self::Tts => "tts",
+            Self::Transcription => "transcription",
         }
     }
 
@@ -186,7 +198,7 @@ fn text_field(body: &Value, key: &str, limit: usize) -> String {
         .unwrap_or_default()
 }
 
-/// 解析测试超时（秒）：缺省或为 null 时使用默认 180 秒，允许范围 10..=600 秒。
+/// 解析测试超时（秒）：缺省或为 null 时使用默认 360 秒，允许范围 10..=600 秒。
 fn parse_timeout_secs(body: &Value) -> Result<Duration, String> {
     let Some(raw) = body.get("timeout_secs") else {
         return Ok(TEST_TIMEOUT);
@@ -428,6 +440,31 @@ fn build_protocol_request(
                 ]
             });
             Ok((req.clone(), req))
+        }
+        TestProtocol::Tts => {
+            // 语音合成测试：一段固定短句，够验证「连得通、拿得到音频」。
+            let req = json!({
+                "model": model,
+                "input": prompt,
+            });
+            Ok((req.clone(), req))
+        }
+        TestProtocol::Transcription => {
+            // 语音转写测试：内置 0.5 秒 16kHz 单声道 PCM WAV，无需用户上传音频即可验通上游。
+            let wav = super::transcriptions::synthetic_test_wav();
+            let mut fields = Vec::new();
+            let trimmed_prompt = prompt.trim();
+            if !trimmed_prompt.is_empty() && trimmed_prompt != DEFAULT_TEST_PROMPT {
+                fields.push(("prompt".to_string(), trimmed_prompt.to_string()));
+            }
+            let (payload, summary) = super::transcriptions::build_internal_payload(
+                model,
+                "connectivity-test.wav",
+                "audio/wav",
+                &wav,
+                &fields,
+            );
+            Ok((summary, payload))
         }
         TestProtocol::SystemOne => {
             let req = json!({
@@ -801,6 +838,88 @@ fn translate_completion(
             raw_response: pipeline::capture_raw_json(&chat_completion),
             images: Vec::new(),
         },
+        TestProtocol::Tts => {
+            let encoded = chat_completion
+                .get("audio")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let content_type = chat_completion
+                .get("contentType")
+                .and_then(Value::as_str)
+                .unwrap_or("audio/wav");
+            match base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                encoded.trim(),
+            ) {
+                Ok(bytes) if !bytes.is_empty() => TestOutcome {
+                    status,
+                    error: None,
+                    reply: format!("语音合成成功：{} 字节（{}）", bytes.len(), content_type),
+                    reasoning_text: String::new(),
+                    raw_response: Some(
+                        json!({ "bytes": bytes.len(), "contentType": content_type }).to_string(),
+                    ),
+                    images: Vec::new(),
+                },
+                _ => TestOutcome {
+                    status: 502,
+                    error: Some("上游未返回有效音频".to_string()),
+                    reply: String::new(),
+                    reasoning_text: String::new(),
+                    raw_response: None,
+                    images: Vec::new(),
+                },
+            }
+        }
+        TestProtocol::Transcription => {
+            let content_type = chat_completion
+                .get("contentType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/json");
+            let encoded = chat_completion
+                .get("bodyBase64")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let decoded = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                encoded.trim(),
+            );
+            let raw_response = decoded
+                .as_ref()
+                .ok()
+                .and_then(|bytes| pipeline::capture_raw_body(bytes));
+            let text = chat_completion
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let reply = if !text.is_empty() {
+                format!("语音转写成功：{text}")
+            } else if let Ok(bytes) = decoded {
+                format!(
+                    "语音转写连通正常（测试静音音频返回空文本，响应 {} 字节，{}）",
+                    bytes.len(),
+                    content_type
+                )
+            } else {
+                return TestOutcome {
+                    status: 502,
+                    error: Some("上游未返回有效的语音转写响应".to_string()),
+                    reply: String::new(),
+                    reasoning_text: String::new(),
+                    raw_response: None,
+                    images: Vec::new(),
+                };
+            };
+            TestOutcome {
+                status,
+                error: None,
+                reply,
+                reasoning_text: String::new(),
+                raw_response,
+                images: Vec::new(),
+            }
+        }
         TestProtocol::Decisions | TestProtocol::SystemOne => TestOutcome {
             status,
             error: None,
@@ -858,6 +977,10 @@ struct TestOutcome {
     images: Vec<Value>,
 }
 
+fn allows_restricted_model_test(panel_auth_enabled: bool, has_admin_session: bool, key_restricted: bool) -> bool {
+    !panel_auth_enabled || has_admin_session || !key_restricted
+}
+
 /// POST /api/models/test
 pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
     let access = match super::model_access::authenticate_call(&headers, super::model_access::MODEL_TEST) {
@@ -902,6 +1025,10 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         crate::server::core::providers::rerank::provider_model_is_rerank(&provider, &model);
     let is_decision =
         crate::server::core::providers::decisions::provider_model_is_decision(&provider, &model);
+    let is_tts =
+        crate::server::core::providers::speech::provider_model_is_speech(&provider, &model);
+    let is_transcription =
+        crate::server::core::providers::transcription::provider_model_is_transcription(&provider, &model);
     let default_decision_protocol = if is_decision {
         crate::server::core::custom_providers::effective_protocol_for(&provider, Some(&model))
             .as_deref()
@@ -927,6 +1054,10 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         "embeddings"
     } else if protocol_raw.is_empty() && is_rerank {
         "rerank"
+    } else if protocol_raw.is_empty() && is_tts {
+        "tts"
+    } else if protocol_raw.is_empty() && is_transcription {
+        "transcription"
     } else if protocol_raw.is_empty() && is_decision {
         default_decision_protocol.as_str()
     } else {
@@ -935,7 +1066,22 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
             .unwrap_or("chat_completions")
     };
     let key_scope = access.scope.clone().unwrap_or_default();
-    if !key_scope.allows_model(&model) {
+    let has_admin_session = crate::server::access::session_valid(&headers)
+        || crate::server::access::local_session_valid(&headers);
+    if !allows_restricted_model_test(
+        crate::server::access::panel_auth_enabled(),
+        has_admin_session,
+        key_scope.is_restricted(),
+    ) {
+        let error = errors::GatewayError::with_status(
+            403,
+            "受限 API Key 需使用管理员会话登录面板后才能测试模型",
+        )
+        .with_code("management_access_denied");
+        pipeline::record_early_failure(&state, logging::now_ms(), &model, "", early_protocol, &access.source, &error);
+        return error.payload_response();
+    }
+    if !key_scope.allows_test_model(&provider, &model) {
         let error = errors::GatewayError::with_status(404, format!("模型 '{model}' 不在这把网关 Key 的可用模型列表里"))
             .with_code("model_not_found");
         pipeline::record_early_failure(&state, logging::now_ms(), &model, "", early_protocol, &access.source, &error);
@@ -972,6 +1118,10 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         TestProtocol::Embeddings
     } else if protocol_raw.is_empty() && is_rerank {
         TestProtocol::Rerank
+    } else if protocol_raw.is_empty() && is_tts {
+        TestProtocol::Tts
+    } else if protocol_raw.is_empty() && is_transcription {
+        TestProtocol::Transcription
     } else if protocol_raw.is_empty() && is_decision {
         default_decision_protocol
     } else {
@@ -1030,6 +1180,30 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         return errors::management_error(
             400,
             "决策模型请使用 Decisions（/v1/decisions）或 System One（/v1/systemone）协议测试",
+        );
+    }
+    if is_tts && protocol != TestProtocol::Tts {
+        return errors::management_error(
+            400,
+            "语音合成模型请使用 Speech（/v1/audio/speech）协议测试",
+        );
+    }
+    if !is_tts && protocol == TestProtocol::Tts {
+        return errors::management_error(
+            400,
+            "当前模型未配置为语音合成协议，请切换为对应协议测试，或在模型管理中调整请求协议",
+        );
+    }
+    if is_transcription && protocol != TestProtocol::Transcription {
+        return errors::management_error(
+            400,
+            "语音转写模型请使用 Transcription（/v1/audio/transcriptions）协议测试",
+        );
+    }
+    if !is_transcription && protocol == TestProtocol::Transcription {
+        return errors::management_error(
+            400,
+            "当前模型未配置为语音转写协议，请切换为对应协议测试，或在模型管理中调整请求协议",
         );
     }
     if !is_embedding && protocol == TestProtocol::Embeddings {
@@ -1094,6 +1268,8 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
                 TestProtocol::ImagesEdits => {
                     model_test_images::DEFAULT_IMAGE_EDIT_PROMPT.to_string()
                 }
+                TestProtocol::Tts => DEFAULT_TEST_TTS_PROMPT.to_string(),
+                TestProtocol::Transcription => String::new(),
                 _ => DEFAULT_TEST_PROMPT.to_string(),
             }
         } else {
@@ -1112,11 +1288,25 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
             | TestProtocol::Rerank
             | TestProtocol::Decisions
             | TestProtocol::SystemOne
+            | TestProtocol::Tts
+            | TestProtocol::Transcription
     ) {
         false
     } else {
         payload.get("stream").and_then(Value::as_bool).unwrap_or(true)
     };
+    let live_stream = payload
+        .get("live_stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && stream
+        && matches!(
+            protocol,
+            TestProtocol::ChatCompletions
+                | TestProtocol::Responses
+                | TestProtocol::Anthropic
+                | TestProtocol::Gemini
+        );
 
     let built_request = if let Some(operation) = protocol.image_operation() {
         let size_raw = text_field(&payload, "size", 32);
@@ -1197,10 +1387,33 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     }
     // 断线兜底：handler 被取消（前端关掉结果弹窗 = abort 掉 fetch）时补 408 终态。
     // 正常路径必须显式 `complete()`，见下面两条出口
-    let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
+    let guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
     // 请求日志的下游请求原文记录按所选协议组装出的请求体（预览对话可直接还原气泡）；
     // 与真实流量同一道闸：仅调试模式开启时采集（见 `capture_raw_json`）
     let raw_request = pipeline::capture_raw_json(&protocol_request);
+
+    if live_stream {
+        return run_live_stream_response(
+            state,
+            telemetry,
+            guard,
+            started_at,
+            provider,
+            model,
+            reasoning,
+            account_id,
+            protocol,
+            protocol_request,
+            request_body,
+            proxy_override,
+            proxy_label,
+            test_scope,
+            timeout,
+            stream,
+            access.source,
+            raw_request,
+        );
+    }
 
     let outcome = run_forward(
         &state,
@@ -1214,8 +1427,52 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         proxy_override,
         test_scope,
         timeout,
+        None,
     )
     .await;
+    ok_json(finalize_test_response(
+        &state,
+        &telemetry,
+        guard,
+        started_at,
+        provider,
+        model,
+        reasoning,
+        protocol,
+        proxy_label,
+        stream,
+        access.source,
+        raw_request,
+        outcome,
+    ))
+}
+
+struct CancelOnDrop(Option<Arc<CancelToken>>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_test_response(
+    state: &ServerState,
+    telemetry: &Arc<RequestTelemetry>,
+    mut guard: DisconnectGuard,
+    started_at: i64,
+    provider: String,
+    model: String,
+    reasoning: String,
+    protocol: TestProtocol,
+    proxy_label: Option<String>,
+    stream: bool,
+    source: RequestSource,
+    raw_request: Option<String>,
+    outcome: TestOutcome,
+) -> Value {
     let finished_at = logging::now_ms();
     let snapshot = telemetry.snapshot();
     // 手动模型测试通过即证明该账号当前可用，直接清除运行期熔断（不动限流/冷却）。
@@ -1236,14 +1493,14 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         started_at,
         model: model.clone(),
         client_model: model.clone(),
-        client_reasoning: reasoning.clone(),
+        client_reasoning: reasoning,
         client_protocol: protocol.as_str().to_string(),
         status: outcome.status,
         raw_request,
-        raw_response: outcome.raw_response.clone(),
+        raw_response: outcome.raw_response,
         is_test: true,
         is_stream: stream,
-        source: access.source.clone(),
+        source: source.clone(),
     };
     pipeline::record_entry(&context, None);
     guard.complete();
@@ -1258,9 +1515,9 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         "model": model,
         "protocol": protocol.as_str(),
         "proxy": proxy_label,
-        "apiKeyId": access.source.api_key.id,
-        "apiKeyName": access.source.api_key.name,
-        "apiKeySource": access.source.api_key.source,
+        "apiKeyId": source.api_key.id,
+        "apiKeyName": source.api_key.name,
+        "apiKeySource": source.api_key.source,
         // 实际承载的家与账号（选路结果，取自 telemetry 快照）：正常情况就是
         // 请求里点名的那两个，但「账号被删 / 被禁用」这类情况下转发层给出的
         // 结论与请求不同，如实回报比回显请求参数有用
@@ -1278,7 +1535,179 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     if !outcome.images.is_empty() {
         response["images"] = Value::Array(outcome.images);
     }
-    ok_json(response)
+    response
+}
+
+fn encode_live_delta_frame(
+    delta: StreamDeltaEvent,
+    started_at: i64,
+    first_delta_ms: &mut Option<i64>,
+) -> Option<axum::body::Bytes> {
+    if delta.content.is_empty() && delta.reasoning.is_empty() {
+        return None;
+    }
+    let mut obj = json!({ "type": "delta" });
+    if !delta.content.is_empty() {
+        obj["content"] = Value::String(delta.content);
+    }
+    if !delta.reasoning.is_empty() {
+        obj["reasoning"] = Value::String(delta.reasoning);
+    }
+    if first_delta_ms.is_none() {
+        let elapsed = (logging::now_ms() - started_at).max(0);
+        *first_delta_ms = Some(elapsed);
+        obj["ttfb_ms"] = json!(elapsed);
+    }
+    Some(axum::body::Bytes::from(format!("data: {obj}\n\n")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live_stream_response(
+    state: ServerState,
+    telemetry: Arc<RequestTelemetry>,
+    guard: DisconnectGuard,
+    started_at: i64,
+    provider: String,
+    model: String,
+    reasoning: String,
+    account_id: String,
+    protocol: TestProtocol,
+    protocol_request: Value,
+    request_body: Value,
+    proxy_override: Option<ProxyOverride>,
+    proxy_label: Option<String>,
+    test_scope: KeyScope,
+    timeout: Duration,
+    stream: bool,
+    source: RequestSource,
+    raw_request: Option<String>,
+) -> Response {
+    let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(64);
+    let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<StreamDeltaEvent>();
+    let drop_cancel = CancelOnDrop(telemetry.cancel_token());
+
+    tokio::spawn(async move {
+        let forward_state = state.clone();
+        let forward_telemetry = telemetry.clone();
+        let forward_model = model.clone();
+        let mut forward_task = tokio::spawn(async move {
+            run_forward(
+                &forward_state,
+                &forward_telemetry,
+                &account_id,
+                protocol,
+                &forward_model,
+                &protocol_request,
+                request_body,
+                stream,
+                proxy_override,
+                test_scope,
+                timeout,
+                Some(delta_tx),
+            )
+            .await
+        });
+
+        let mut first_delta_ms: Option<i64> = None;
+        let mut client_gone = false;
+        let mut delta_closed = false;
+        let outcome = loop {
+            tokio::select! {
+                res = &mut forward_task => {
+                    break res.unwrap_or_else(|_| TestOutcome {
+                        status: 500,
+                        error: Some("模型测试任务异常中止".to_string()),
+                        reply: String::new(),
+                        reasoning_text: String::new(),
+                        raw_response: None,
+                        images: Vec::new(),
+                    });
+                }
+                maybe_delta = delta_rx.recv(), if !client_gone && !delta_closed => {
+                    match maybe_delta {
+                        Some(delta) => {
+                            if let Some(frame) = encode_live_delta_frame(delta, started_at, &mut first_delta_ms) {
+                                if sse_tx.send(frame).await.is_err() {
+                                    client_gone = true;
+                                    if let Some(token) = telemetry.cancel_token() {
+                                        token.cancel();
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            delta_closed = true;
+                        }
+                    }
+                }
+            }
+        };
+
+        // 排空转发任务结束前最后入队的增量帧
+        while !client_gone {
+            match delta_rx.try_recv() {
+                Ok(delta) => {
+                    if let Some(frame) = encode_live_delta_frame(delta, started_at, &mut first_delta_ms) {
+                        if sse_tx.send(frame).await.is_err() {
+                            client_gone = true;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let result = finalize_test_response(
+            &state,
+            &telemetry,
+            guard,
+            started_at,
+            provider,
+            model,
+            reasoning,
+            protocol,
+            proxy_label,
+            stream,
+            source,
+            raw_request,
+            outcome,
+        );
+        if !client_gone {
+            let payload = json!({ "type": "done", "result": result });
+            let _ = sse_tx
+                .send(axum::body::Bytes::from(format!("data: {payload}\n\n")))
+                .await;
+        }
+    });
+
+    let body_stream = futures::stream::unfold(
+        (sse_rx, drop_cancel),
+        |(mut rx, mut cancel)| async move {
+            match rx.recv().await {
+                Some(chunk) => Some((Ok::<Bytes, std::convert::Infallible>(chunk), (rx, cancel))),
+                None => {
+                    cancel.0 = None;
+                    None
+                }
+            }
+        },
+    );
+    let mut response = Response::new(axum::body::Body::from_stream(body_stream));
+    *response.status_mut() = axum::http::StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+    response
 }
 
 /// 真正发一次：转发 + 把三路结果按所选协议收敛成 [`TestOutcome`]。
@@ -1301,6 +1730,7 @@ async fn run_forward(
     proxy_override: Option<ProxyOverride>,
     test_scope: KeyScope,
     timeout: Duration,
+    delta_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamDeltaEvent>>,
 ) -> TestOutcome {
     let deadline = tokio::time::Instant::now() + timeout;
     let finalize_request = protocol.is_image().then(|| request_body.clone());
@@ -1334,6 +1764,8 @@ async fn run_forward(
             TestProtocol::ImagesGenerations => state.upstream().generate_images(request).await,
             TestProtocol::ImagesEdits => state.upstream().edit_images(request).await,
             TestProtocol::Embeddings => state.upstream().create_embeddings(request).await,
+            TestProtocol::Tts => state.upstream().create_speech(request).await,
+            TestProtocol::Transcription => state.upstream().create_transcription(request).await,
             TestProtocol::Rerank => state.upstream().create_rerank(request).await,
             TestProtocol::Decisions => {
                 state
@@ -1463,7 +1895,12 @@ async fn run_forward(
             use futures::StreamExt;
             match tokio::time::timeout_at(
                 deadline,
-                aggregate_frame_stream(source.boxed(), telemetry.clone(), FramePolicy::default()),
+                aggregate_frame_stream_with_delta(
+                    source.boxed(),
+                    telemetry.clone(),
+                    FramePolicy::default(),
+                    delta_tx,
+                ),
             )
             .await
             {
@@ -1481,5 +1918,18 @@ async fn run_forward(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allows_restricted_model_test;
+
+    #[test]
+    fn restricted_key_requires_admin_session_for_model_test_when_panel_auth_enabled() {
+        assert!(!allows_restricted_model_test(true, false, true));
+        assert!(allows_restricted_model_test(true, true, true));
+        assert!(allows_restricted_model_test(true, false, false));
+        assert!(allows_restricted_model_test(false, false, true));
     }
 }

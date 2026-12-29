@@ -1,25 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { compactRequestsDb, fetchGatewayConfig, fetchStorageInfo, saveGatewayConfig, type StorageSummary } from '../core/api'
 import { logout } from '../core/auth'
 import { probe } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
 import { localeOptions, rawLocale, setLocale, t } from '../core/i18n'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
-import { baseLabel, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
+import { baseLabel, serverIdentity } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
 import { store, useStore, type ThemeMode } from '../core/store'
-import {
-  APP_VERSION,
-  cancelApkDownload,
-  canSelfUpdate,
-  checkMobileUpdate,
-  downloadApk,
-  hasDownloadedApk,
-  installDownloadedApk,
-  resolveUpdatePageUrl,
-  type DownloadProgress,
-  type MobileUpdateInfo,
-} from '../core/updater'
 import {
   CommonCard,
   CommonScaffold,
@@ -34,6 +22,7 @@ import {
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { SettingsUpdatesSection } from './SettingsUpdatesSection'
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string }> = [
   { id: 'system', label: '跟随系统' },
@@ -47,7 +36,7 @@ const UNITS_OPTIONS: ReadonlyArray<{ id: UnitsPreference; label: string }> = [
   { id: 'en', label: 'k / M / B' },
 ]
 
-export function SettingsView() {
+export function SettingsView({ active = true }: { active?: boolean }) {
   const {
     server,
     servers,
@@ -59,8 +48,7 @@ export function SettingsView() {
     session,
     loading,
     sessionError,
-    mobileUpdate,
-    revision,
+    refreshSeq,
   } = useStore()
   const currentLocale = rawLocale()
   const [loginNoAutoOpen, setLoginNoAutoOpen] = useLoginNoAutoOpen()
@@ -71,24 +59,29 @@ export function SettingsView() {
   const [compacting, setCompacting] = useState(false)
   const [probing, setProbing] = useState(false)
   const [gatewayVer, setGatewayVer] = useState<string>('')
-
-  const [updatePhase, setUpdatePhase] = useState<
-    'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'downloaded'
-  >('idle')
-  const [updateInfo, setUpdateInfo] = useState<MobileUpdateInfo | null>(null)
-  const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null)
-  const [updateErr, setUpdateErr] = useState('')
-  const platform = nativePlatform()
-  const selfUpdate = canSelfUpdate()
+  const configFetchedAtRef = useRef(0)
+  const configRefreshSeqRef = useRef(-1)
+  const metaFetchedAtRef = useRef(0)
+  const metaRefreshSeqRef = useRef(-1)
 
   useEffect(() => {
-    if (!session) return
+    if (!active || !session) return
+    const now = Date.now()
+    if (
+      configRefreshSeqRef.current === refreshSeq
+      && configFetchedAtRef.current > 0
+      && now - configFetchedAtRef.current < 60_000
+    ) {
+      return
+    }
+    configRefreshSeqRef.current = refreshSeq
+    configFetchedAtRef.current = now
     const controller = new AbortController()
     fetchGatewayConfig(controller.signal)
       .then(cfg => setNewAccountsDisabled(cfg?.newAccountsDisabledByDefault === true))
       .catch(() => {})
     return () => controller.abort()
-  }, [session, server, revision])
+  }, [active, session, server, refreshSeq])
 
   async function toggleNewAccountsDisabled(next: boolean) {
     if (!session || newAccountsDisabledBusy) return
@@ -109,30 +102,19 @@ export function SettingsView() {
   }
 
   useEffect(() => {
-    void hasDownloadedApk().then(res => {
-      if (res.exists) setUpdatePhase('downloaded')
-    })
-  }, [])
-
-  useEffect(() => {
-    if (!mobileUpdate) {
-      setUpdateInfo(null)
-      setUpdatePhase(prev => (prev === 'available' || prev === 'latest' ? 'idle' : prev))
+    if (!active || !server?.base) return
+    const now = Date.now()
+    if (
+      metaRefreshSeqRef.current === refreshSeq
+      && metaFetchedAtRef.current > 0
+      && now - metaFetchedAtRef.current < 60_000
+    ) {
       return
     }
-    setUpdateInfo(mobileUpdate)
-    setUpdatePhase(prev => {
-      if (prev === 'downloading' || prev === 'downloaded' || prev === 'checking') return prev
-      if (mobileUpdate.hasUpdate === true) return 'available'
-      if (mobileUpdate.hasUpdate === false) return 'latest'
-      return prev
-    })
-  }, [mobileUpdate])
-
-  useEffect(() => {
+    metaRefreshSeqRef.current = refreshSeq
+    metaFetchedAtRef.current = now
     const controller = new AbortController()
     const id = serverIdentity()
-    if (!server?.base) return
     fetchStorageInfo(controller.signal)
       .then(info => {
         if (serverIdentity() === id) setStorage(info)
@@ -144,7 +126,7 @@ export function SettingsView() {
       })
       .catch(() => {})
     return () => controller.abort()
-  }, [revision, server?.base])
+  }, [active, refreshSeq, server?.base])
 
   const handleCompactDb = async () => {
     if (compacting) return
@@ -177,94 +159,6 @@ export function SettingsView() {
       }
     } finally {
       setProbing(false)
-    }
-  }
-
-  const updatePageUrl = resolveUpdatePageUrl(updateInfo?.pageUrl, {
-    platform,
-    version: updateInfo?.latestVersion,
-    prerelease: updateInfo?.prerelease,
-  })
-  const hasDirectIpa = platform === 'ios' && Boolean(updateInfo?.asset?.url)
-
-  const handleCheckAppUpdate = async () => {
-    if (updatePhase === 'checking' || updatePhase === 'downloading') return
-    const prevPhase = updatePhase
-    const prevVersion = updateInfo?.latestVersion ?? null
-    setUpdatePhase('checking')
-    setUpdateErr('')
-    try {
-      const res = await checkMobileUpdate()
-      setUpdateInfo(res)
-      store.setMobileUpdate(res)
-      if (res.hasUpdate === true) {
-        const keepDownloaded =
-          prevPhase === 'downloaded' &&
-          Boolean(prevVersion && res.latestVersion && res.latestVersion === prevVersion)
-        setUpdatePhase(keepDownloaded ? 'downloaded' : 'available')
-        if (prevVersion && res.latestVersion && res.latestVersion !== prevVersion) {
-          store.toast(`已发现更新版本 ${res.latestVersion}`, 'success')
-        } else if (
-          (prevPhase === 'available' || prevPhase === 'downloaded') &&
-          res.latestVersion &&
-          res.latestVersion === prevVersion
-        ) {
-          store.toast('已是当前最新可更新版本', 'info')
-        }
-      } else if (res.hasUpdate === false) {
-        setUpdatePhase('latest')
-        store.toast('当前已是最新版本', 'success')
-      } else {
-        setUpdatePhase('idle')
-        store.toast('暂未发现适配当前设备的安装包', 'info')
-      }
-    } catch (err) {
-      setUpdateErr(err instanceof Error ? err.message : '检查更新失败')
-      setUpdatePhase(prevPhase)
-    }
-  }
-
-  const handleOpenExternalUpdate = () => {
-    const target = hasDirectIpa ? updateInfo?.asset?.url : updatePageUrl
-    void openExternalUrl(target || updatePageUrl)
-  }
-
-  const handleDownloadApk = async () => {
-    const url = updateInfo?.asset?.url
-    if (!url) {
-      void openExternalUrl(resolveUpdatePageUrl(updateInfo?.pageUrl))
-      return
-    }
-    setUpdatePhase('downloading')
-    setUpdateErr('')
-    setDlProgress({ received: 0, total: updateInfo.asset?.size || 0, percent: -1 })
-    try {
-      await downloadApk(url, p => setDlProgress(p))
-      setUpdatePhase('downloaded')
-      store.toast('新版本安装包下载完成', 'success')
-    } catch (err) {
-      setUpdateErr(err instanceof Error ? err.message : '下载失败')
-      setUpdatePhase('available')
-    } finally {
-      setDlProgress(null)
-    }
-  }
-
-  const handleInstallApk = async () => {
-    setUpdateErr('')
-    try {
-      const res = await installDownloadedApk()
-      if (res === 'needs_permission') {
-        store.toast('请授予「安装未知来源应用」权限后再次点击安装', 'info')
-      } else {
-        store.toast('正在打开系统安装器…', 'success')
-      }
-    } catch (err) {
-      setUpdateErr(err instanceof Error ? err.message : '安装失败')
-      const cached = await hasDownloadedApk()
-      if (!cached.exists) {
-        setUpdatePhase(updateInfo?.hasUpdate === true ? 'available' : 'idle')
-      }
     }
   }
 
@@ -501,6 +395,28 @@ export function SettingsView() {
           chevron
           onClick={() => store.openSheet({ kind: 'nav-customizer' })}
         />
+        {!packaged ? (
+          <ListItem
+            icon='monitor'
+            title={t('切换到桌面版网页')}
+            subtitle={t('在电脑版完整管理界面中打开当前网关')}
+            chevron
+            onClick={() => {
+              const w = window.innerWidth || document.documentElement.clientWidth || 0
+              const h = window.innerHeight || document.documentElement.clientHeight || 0
+              const coarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches)
+              const narrowNow = (w > 0 && w <= 767) || (coarse && h > 0 && h <= 500)
+              try { sessionStorage.removeItem('agent2api.autoMobile') } catch { /* ignore */ }
+              if (narrowNow) {
+                try { localStorage.setItem('agent2api.uiView', 'desktop') } catch { /* ignore */ }
+                window.location.href = '/?view=desktop'
+              } else {
+                try { localStorage.removeItem('agent2api.uiView') } catch { /* ignore */ }
+                window.location.href = '/'
+              }
+            }}
+          />
+        ) : null}
       </ListGroup>
 
       <PickerSheet
@@ -512,146 +428,13 @@ export function SettingsView() {
         onClose={() => setLangPickerOpen(false)}
       />
 
-      <SectionHeader title='应用更新与数据安全' />
-      <CommonCard>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            <span className='fc-icon-badge'>
-              <GlyphIcon name='bolt' size={18} />
-            </span>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 14.5, fontWeight: 700 }}>
-                {updatePhase === 'available'
-                  ? `发现新版本 ${updateInfo?.latestVersion || ''}`
-                  : updatePhase === 'downloaded'
-                    ? '新版本安装包已就绪'
-                    : updatePhase === 'latest'
-                      ? '已是最新版本'
-                      : `移动端 v${APP_VERSION}`}
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
-                {updatePhase === 'downloading'
-                  ? dlProgress && dlProgress.percent >= 0
-                    ? `正在下载安装包 (${dlProgress.percent}%)…`
-                    : '正在连接官网下载安装包…'
-                  : gatewayVer
-                    ? `网关服务端 v${gatewayVer}`
-                    : '检查官方网站最新客户端版本'}
-              </div>
-            </div>
-          </div>
+      <SettingsUpdatesSection
+        active={active}
+        gatewayVer={gatewayVer}
+        onGatewayVersionChange={setGatewayVer}
+      />
 
-          {updatePhase === 'downloading' ? (
-            <button
-              type='button'
-              className='fc-btn is-sm is-pill'
-              onClick={async () => {
-                await cancelApkDownload()
-                setUpdatePhase('available')
-                setDlProgress(null)
-              }}
-            >
-              取消
-            </button>
-          ) : updatePhase === 'downloaded' ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-              <button
-                type='button'
-                className='fc-btn is-tonal is-sm is-pill'
-                onClick={handleCheckAppUpdate}
-              >
-                重新检查
-              </button>
-              <button
-                type='button'
-                className='fc-btn is-primary is-sm is-pill'
-                onClick={handleInstallApk}
-              >
-                安装
-              </button>
-            </div>
-          ) : updatePhase === 'available' ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-              <button
-                type='button'
-                className='fc-btn is-tonal is-sm is-pill'
-                onClick={handleCheckAppUpdate}
-              >
-                重新检查
-              </button>
-              <button
-                type='button'
-                className='fc-btn is-primary is-sm is-pill'
-                onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
-              >
-                {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
-              </button>
-            </div>
-          ) : (
-            <button
-              type='button'
-              className='fc-btn is-tonal is-sm is-pill'
-              disabled={updatePhase === 'checking'}
-              onClick={handleCheckAppUpdate}
-            >
-              {updatePhase === 'checking' ? '检查中…' : '检查更新'}
-            </button>
-          )}
-        </div>
-
-        {updatePhase === 'downloading' ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <div
-              style={{
-                height: 6,
-                borderRadius: 999,
-                background: 'var(--fc-inset)',
-                overflow: 'hidden',
-              }}
-            >
-              <div
-                style={{
-                  height: '100%',
-                  width: `${Math.max(5, dlProgress?.percent ?? 15)}%`,
-                  background: 'var(--fc-primary)',
-                  transition: 'width 180ms ease',
-                }}
-              />
-            </div>
-          </div>
-        ) : null}
-
-        {updatePhase === 'available' && platform === 'ios' ? (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-              未签名 IPA，下载后需通过 AltStore / SideStore 或自签名安装
-            </span>
-            {hasDirectIpa ? (
-              <button
-                type='button'
-                className='fc-btn is-tonal is-sm is-pill'
-                onClick={() => void openExternalUrl(updatePageUrl)}
-              >
-                官网下载页
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-
-        {updateInfo?.notes && (updatePhase === 'available' || updatePhase === 'downloaded') ? (
-          <div
-            className='fc-inner-block'
-            style={{ fontSize: 12, color: 'var(--fc-text-secondary)', whiteSpace: 'pre-wrap' }}
-          >
-            {updateInfo.notes}
-          </div>
-        ) : null}
-
-        {updateErr ? (
-          <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{updateErr}</div>
-        ) : null}
-      </CommonCard>
-
+      <SectionHeader title={t('数据与安全')} />
       <ListGroup>
         <ListItem
           icon='database'

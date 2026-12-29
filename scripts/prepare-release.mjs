@@ -13,7 +13,7 @@
  *   --dry-run        仅展示将修改的版本位置，不改文件、不跑构建
  *   --skip-checks    改完版本后跳过 cargo check 与 npm run mobile:build
  *   --full-frontend  额外重编 ui-islands 与 i18n（等同 CI 的完整前端同源重建）
- *   --allow-branch   忽略「正式版在 main、beta 版在 beta」的分支校验
+ *   --allow-branch   忽略「必须在 main 分支发布」的分支校验
  *   --force          工作区存在未提交改动时也继续修改版本号
  */
 import { existsSync, readFileSync } from 'node:fs'
@@ -98,7 +98,10 @@ function readBuildRepoWiring() {
   const workflowRepo = /repository:\s*([^\s#]+)/.exec(buildYml)?.[1] || '?'
   const appDefaultRepo = /DEFAULT_REPO[^"]*"([^"]+)"/.exec(versionRs)?.[1] || '?'
   const pluginFallbackRepo = /FALLBACK_REPO[^"]*"([^"]+)"/.exec(pluginUpdateRs)?.[1] || '?'
-  const protoTag = /agent2api-provider-protocol\s*=\s*\{[^\n]*tag\s*=\s*"([^"]+)"/.exec(serverCargo)?.[1] || '?'
+  const protoTag = /agent2api-provider-protocol\s*=\s*\{[^\n]*tag\s*=\s*"([^"]+)"/.exec(serverCargo)?.[1]
+    || (/agent2api-provider-protocol\s*=\s*\{[^\n]*path\s*=\s*"\.\.\/protocol"/.test(serverCargo)
+      ? `内嵌 v${readCargoPackageVersion(path.join(ROOT, 'desktop-tauri/src-tauri/protocol/Cargo.toml'))}`
+      : '?')
   return { workflowRepo, appDefaultRepo, pluginFallbackRepo, protoTag }
 }
 
@@ -138,6 +141,13 @@ function printStatusReport() {
     if (docTouchRaw) {
       console.log(`ℹ️  自 ${lastTag} 起涉及脚本/安装文档/工作流的改动：${docTouchRaw.split(/\r?\n/).join(', ')}`)
     }
+  }
+
+  const dockerRes = runSpawn('node', ['scripts/check-docker-context.mjs'], { cwd: ROOT, capture: true })
+  if (dockerRes.status === 0) {
+    console.log(dockerRes.stdout.trim())
+  } else {
+    console.log(`⚠️  容器构建上下文预检未通过：\n${(dockerRes.stderr || dockerRes.stdout).trim()}`)
   }
 
   const curVer = rows[0].current
@@ -181,12 +191,11 @@ function main() {
   const rows = readCurrentVersions()
   const currentVersion = rows[0].current
   const targetVersion = resolveTargetVersion(currentVersion, spec)
-  const targetSemver = parseSemver(targetVersion)
-  const isBeta = targetSemver.prerelease.length > 0
+  parseSemver(targetVersion)
   const branch = execText('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: ROOT })
 
   if (!flags.has('allow-branch')) {
-    const expectedBranch = isBeta ? 'beta' : 'main'
+    const expectedBranch = 'main'
     if (branch !== expectedBranch) {
       throw new Error(`当前分支是 ${branch}，而目标版本 ${targetVersion} 应在 ${expectedBranch} 分支上发布；确认无误可加 --allow-branch`)
     }
@@ -207,9 +216,13 @@ function main() {
   }
 
   if (!flags.has('skip-checks')) {
-    console.log('\n→ 刷新 Cargo.lock 并校验主程序与测试代码编译（cargo check --tests）…')
-    const cargoRes = runSpawn('cargo', ['check', '--manifest-path', 'desktop-tauri/src-tauri/Cargo.toml', '--tests'], { cwd: ROOT })
-    if (cargoRes.status !== 0) throw new Error('cargo check --tests 失败')
+    console.log('\n→ 校验容器构建上下文（Dockerfile 与 .dockerignore）…')
+    const dockerCheckRes = runSpawn('node', ['scripts/check-docker-context.mjs'], { cwd: ROOT })
+    if (dockerCheckRes.status !== 0) throw new Error('容器构建上下文校验未通过，已拦截发版准备')
+
+    console.log('\n→ 刷新 Cargo.lock 并校验主程序与测试代码编译（cargo check --workspace --tests）…')
+    const cargoRes = runSpawn('cargo', ['check', '--manifest-path', 'desktop-tauri/src-tauri/Cargo.toml', '--workspace', '--tests'], { cwd: ROOT })
+    if (cargoRes.status !== 0) throw new Error('cargo check --workspace --tests 失败')
 
     console.log('\n→ 运行全链路启动、存量数据整理与管理面板核心接口冒烟测试…')
     const smokeRes = runSpawn('node', ['scripts/cargo-test.mjs', '--lib', 'server::native_gateway_tests::full_lifecycle_bootstrap_maintenance_and_panel_smoke'], { cwd: ROOT })

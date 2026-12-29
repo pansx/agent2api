@@ -2,7 +2,8 @@ import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Button, SegmentedControl, TooltipProvider,
-  Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle,
+  Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle,
+  cn,
   type SegmentedControlOption,
 } from '@ui'
 import { t } from '../i18n'
@@ -90,6 +91,42 @@ function ChevronIcon({ dir }: { dir: 'up' | 'down' }) {
   )
 }
 
+function FullscreenIcon({ active }: { active: boolean }) {
+  return (
+    <svg width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='currentColor' strokeWidth='1.4' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+      {active ? (
+        <>
+          <path d='M4.5 1.5v3h-3' />
+          <path d='M7.5 1.5v3h3' />
+          <path d='M1.5 7.5h3v3' />
+          <path d='M10.5 7.5h-3v3' />
+        </>
+      ) : (
+        <>
+          <path d='M1.5 4.5v-3h3' />
+          <path d='M7.5 1.5h3v3' />
+          <path d='M10.5 7.5v3h-3' />
+          <path d='M4.5 10.5h-3v-3' />
+        </>
+      )}
+    </svg>
+  )
+}
+
+function CloseIcon() {
+  return (
+    <svg viewBox='0 0 12 12' className='size-3' aria-hidden='true'>
+      <path
+        d='M2.5 2.5l7 7M9.5 2.5l-7 7'
+        stroke='currentColor'
+        strokeWidth='1.5'
+        strokeLinecap='round'
+        fill='none'
+      />
+    </svg>
+  )
+}
+
 type ActiveTarget = {
   id: string
   row: RequestRow | null
@@ -134,7 +171,9 @@ function RequestDetail({
   const [rawHint, setRawHint] = React.useState('')
   const [actionHint, setActionHint] = React.useState('')
   const [terminate, setTerminate] = React.useState<TerminateState>('idle')
+  const [fullscreen, setFullscreen] = React.useState(false)
   const { debug: debugSetting } = useSettings()
+  const debugMode = debugSetting.status === 'ready' ? debugSetting.mode : null
   const debugOn = debugSetting.status === 'ready' ? debugSetting.on : null
   const running = isRunning(detailRow)
 
@@ -299,7 +338,9 @@ function RequestDetail({
       setDebug({ data })
       setRawHint(data.truncated
         ? t('这条报文由旧版本截断保存，缺失内容无法恢复')
-        : t('内容按原样保存，请求头中的凭据字段已替换为 [redacted]'))
+        : data.captureMode === 'errors_only'
+          ? t('仅错误模式捕获的真实错误尝试，凭据字段已替换为 [redacted]')
+          : t('内容按原样保存，请求头中的凭据字段已替换为 [redacted]'))
     } catch (error) {
       if (isStale()) return
       setRawHint('')
@@ -463,8 +504,16 @@ function RequestDetail({
   return (
     <TooltipProvider delay={160}>
       <Dialog open onOpenChange={next => { if (!next) onClose() }}>
-        <DialogContent className='h-[min(620px,calc(100dvh-48px))] w-[min(780px,calc(100vw-32px))] text-foreground'>
-          <DialogHeader className='shrink-0 gap-2'>
+        <DialogContent
+          showCloseButton={false}
+          data-fullscreen={fullscreen ? 'true' : undefined}
+          className={cn(
+            fullscreen
+              ? 'req-detail-fullscreen top-0 left-0 h-[100dvh] max-h-[100dvh] w-[100vw] max-w-none translate-x-0 translate-y-0 rounded-none border-0 text-foreground'
+              : 'h-[min(620px,calc(100dvh-48px))] w-[min(780px,calc(100vw-32px))] text-foreground',
+          )}
+        >
+          <DialogHeader className='shrink-0 gap-2 pr-3'>
             <div className='flex min-w-0 flex-1 items-center gap-2.5'>
               <DialogTitle className='truncate text-[15px] font-semibold text-foreground'>
                 {t('请求详情')}
@@ -500,6 +549,25 @@ function RequestDetail({
                 </Button>
               </div>
             ) : null}
+            <div className='inline-flex shrink-0 items-center gap-1'>
+              <Button
+                variant='ghost'
+                size='icon-sm'
+                type='button'
+                onClick={() => setFullscreen(prev => !prev)}
+                title={fullscreen ? t('退出全屏') : t('全屏')}
+                aria-label={fullscreen ? t('退出全屏') : t('全屏')}
+                aria-pressed={fullscreen}
+              >
+                <FullscreenIcon active={fullscreen} />
+              </Button>
+              <DialogClose
+                data-slot='dialog-close'
+                render={<Button variant='ghost' size='icon-sm' type='button' title={t('关闭')} aria-label={t('关闭')} />}
+              >
+                <CloseIcon />
+              </DialogClose>
+            </div>
           </DialogHeader>
 
           <div className='flex shrink-0 flex-wrap items-center gap-2 border-b border-hairline px-5 py-2.5'>
@@ -531,6 +599,7 @@ function RequestDetail({
                     localDirect={detailRow?.origin === 'local_direct'}
                     running={running}
                     debugOn={debugOn}
+                    debugMode={debugMode}
                     active={active === 'preview'}
                     requestKey={requestKey}
                     scrollContainerRef={bodyRef}
@@ -542,7 +611,7 @@ function RequestDetail({
             {showRawTab && visitedTabs.has('raw') ? (
               <section hidden={active !== 'raw'} className='min-w-0 shrink-0'>
                 <DetailErrorBoundary key={`raw:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
-                  <RawPane state={debug} running={running} debugOn={debugOn} onRetry={refreshDebug} />
+                  <RawPane state={debug} running={running} debugOn={debugOn} debugMode={debugMode} onRetry={refreshDebug} />
                 </DetailErrorBoundary>
               </section>
             ) : null}

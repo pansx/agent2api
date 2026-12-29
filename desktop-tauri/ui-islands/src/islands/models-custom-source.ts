@@ -107,7 +107,7 @@ export type ManageModel = {
   upstreamStatus?: 'undeployed' | null
   /** 自定义提供商模型显式指定的协议（空串 / undefined = 跟随提供商默认或模板推导） */
   protocol?: string
-  /** 自定义提供商模型实际生效的协议（chat_completions / responses / anthropic / gemini / images / embeddings / rerank / decisions / systemone） */
+  /** 自定义提供商模型实际生效的协议（chat_completions / responses / anthropic / gemini / images / images_edits / embeddings / rerank / decisions / systemone / tts / gemini_tts） */
   effectiveProtocol?: string
   /** 所属自定义提供商的默认协议 */
   providerProtocol?: string
@@ -127,6 +127,7 @@ export type ManageMapping = {
   provider: string
   enabled: boolean
   reasoning: string
+  serviceTier?: string
   isDefault?: boolean
   dangling?: boolean
   carried?: boolean
@@ -149,6 +150,17 @@ export type ManageView = {
   /** 候选思考等级（只有内置家那份响应带；缺了走 models-reasoning.ts 的兜底表） */
   reasoningLevels?: string[]
   pricingSettings?: import('./model-pricing').ModelPricingSettings | null
+  /** 刷新远程目录发现新模型时是否自动启用（默认 false） */
+  autoEnableNewModels?: boolean
+}
+
+export type CustomServiceTier = 'priority' | 'ultrafast'
+
+export function normalizeCustomServiceTier(value: unknown): CustomServiceTier | '' {
+  const raw = String(value ?? '').trim().toLowerCase()
+  if (raw === 'fast' || raw === 'priority') return 'priority'
+  if (raw === 'ultrafast' || raw === 'ultra_fast' || raw === 'ultra-fast') return 'ultrafast'
+  return ''
 }
 
 /** 目录缓存里的一条自定义提供商记录（providers.js 的 customList()） */
@@ -157,6 +169,7 @@ export type CustomProviderModelRecord = {
   kind?: unknown
   enabled?: unknown
   reasoning?: unknown
+  serviceTier?: unknown
   protocol?: unknown
   imagesEditStyle?: unknown
   /** 用户手动保存的能力位覆盖（稀疏表；整表写回时原样保留） */
@@ -185,7 +198,7 @@ export type CustomProviderRecord = {
   imagesEditStyle?: unknown
   createdAt?: unknown
   models?: CustomProviderModelRecord[]
-  mappings?: Array<{ alias?: unknown; target?: unknown; enabled?: unknown; reasoning?: unknown }>
+  mappings?: Array<{ alias?: unknown; target?: unknown; enabled?: unknown; reasoning?: unknown; serviceTier?: unknown }>
 }
 
 export const CUSTOM_IMAGES_EDIT_STYLE_OPTIONS = [
@@ -226,10 +239,14 @@ export const CUSTOM_PROTOCOL_OPTIONS = [
   { value: 'anthropic', label: 'Anthropic - Messages', shortLabel: 'Anthropic Messages' },
   { value: 'gemini', label: 'Google - Gemini', shortLabel: 'Gemini' },
   { value: 'images', label: 'OpenAI - Images (/images/generations)', shortLabel: 'Images' },
+  { value: 'images_edits', label: 'OpenAI - Images Edit (/images/edits, JSON)', shortLabel: 'Images Edit' },
   { value: 'embeddings', label: 'OpenAI - Embeddings', shortLabel: 'Embeddings' },
   { value: 'rerank', label: 'Rerank (/rerank)', shortLabel: 'Rerank' },
   { value: 'decisions', label: 'OpenAI - Decisions (/decisions)', shortLabel: 'Decisions' },
   { value: 'systemone', label: 'System One (/systemone)', shortLabel: 'System One' },
+  { value: 'tts', label: 'OpenAI - Speech (/audio/speech)', shortLabel: 'Speech' },
+  { value: 'gemini_tts', label: 'Gemini - Speech (/audio/speech, 翻译)', shortLabel: 'Gemini Speech' },
+  { value: 'transcription', label: 'OpenAI - Transcription (/audio/transcriptions)', shortLabel: 'Transcription' },
 ] as const
 
 export type CustomProtocolValue = (typeof CUSTOM_PROTOCOL_OPTIONS)[number]['value']
@@ -246,9 +263,17 @@ export function customProtocolLabel(value: unknown, short = false): string {
 }
 
 export function geminiVersionedBase(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, '').replace(/\/models$/i, '')
+  const trimmed = baseUrl.trim().replace(/\/+$/, '').replace(/\/models$/i, '').replace(/\/+$/, '')
   if (!trimmed) return ''
-  return /\/(?:v1beta|v1alpha|v1)$/i.test(trimmed) ? trimmed : `${trimmed}/v1beta`
+  const lower = trimmed.toLowerCase()
+  const hasVertexVersionedPath =
+    lower.includes('/v1/publishers/')
+    || lower.includes('/v1beta1/publishers/')
+    || lower.includes('/v1/projects/')
+    || lower.includes('/v1beta1/projects/')
+  return /\/(?:v1beta|v1alpha|v1)$/i.test(trimmed) || hasVertexVersionedPath
+    ? trimmed
+    : `${trimmed}/v1beta`
 }
 
 /** 根据 Base URL 与协议拼接实际转发时的完整请求地址预览 */
@@ -271,6 +296,22 @@ export function previewCustomEndpointUrl(baseUrl: unknown, protocol: unknown, ur
   if (proto === 'images') {
     const cleanBase = base.replace(/\/images\/(?:generations|edits)$/i, '')
     return `${cleanBase}/images/generations${suffix}`
+  }
+  if (proto === 'images_edits') {
+    const cleanBase = base.replace(/\/images\/(?:generations|edits)$/i, '')
+    return `${cleanBase}/images/edits${suffix}`
+  }
+  if (proto === 'tts') {
+    const cleanBase = base.replace(/\/audio\/speech$/i, '')
+    return `${cleanBase}/audio/speech${suffix}`
+  }
+  if (proto === 'gemini_tts') {
+    const versioned = geminiVersionedBase(base)
+    return versioned ? `${versioned}/models/{model}:generateContent${suffix}` : ''
+  }
+  if (proto === 'transcription') {
+    const cleanBase = base.replace(/\/audio\/transcriptions$/i, '')
+    return `${cleanBase}/audio/transcriptions${suffix}`
   }
   if (proto === 'embeddings') {
     return `${base}/embeddings${suffix}`
@@ -407,7 +448,7 @@ type ProvidersBridge = {
 }
 
 /** 提交入口的入参：三态语义与后端一致（字段不给 = 不改） */
-type BindingPatch = { enabled?: boolean; reasoning?: string; create?: boolean }
+type BindingPatch = { enabled?: boolean; reasoning?: string; serviceTier?: string; create?: boolean }
 
 /* ─── 运行期读 window ─────────────────────────── */
 
@@ -475,11 +516,18 @@ type DraftModel = {
   id: string
   enabled: boolean
   reasoning: string
+  serviceTier?: CustomServiceTier
   protocol?: CustomProtocolValue
   imagesEditStyle?: ImagesEditStyle
   capabilities?: Record<string, number | boolean | string[]>
 }
-type DraftMapping = { alias: string; target: string; enabled: boolean; reasoning: string }
+type DraftMapping = {
+  alias: string
+  target: string
+  enabled: boolean
+  reasoning: string
+  serviceTier?: CustomServiceTier
+}
 
 /**
  * 记录条目的能力位 → 可提交的稀疏对象（空表给 `undefined`：整表提交里不带
@@ -508,6 +556,8 @@ function draftOf(provider: CustomProviderRecord | null): { models: DraftModel[];
         enabled: model?.enabled !== false,
         reasoning: typeof model?.reasoning === 'string' ? model.reasoning : '',
       }
+      const serviceTier = normalizeCustomServiceTier(model?.serviceTier)
+      if (serviceTier) draft.serviceTier = serviceTier
       const protocol = normalizeCustomProtocol(model?.protocol)
       if (protocol) draft.protocol = protocol
       const editStyle = normalizeOptionalImagesEditStyle(model?.imagesEditStyle)
@@ -519,12 +569,17 @@ function draftOf(provider: CustomProviderRecord | null): { models: DraftModel[];
     })
     .filter(model => model.id)
   const mappings = (Array.isArray(provider?.mappings) ? provider.mappings : [])
-    .map(mapping => ({
-      alias: String(mapping?.alias ?? '').trim(),
-      target: String(mapping?.target ?? '').trim(),
-      enabled: mapping?.enabled !== false,
-      reasoning: typeof mapping?.reasoning === 'string' ? mapping.reasoning : '',
-    }))
+    .map(mapping => {
+      const draft: DraftMapping = {
+        alias: String(mapping?.alias ?? '').trim(),
+        target: String(mapping?.target ?? '').trim(),
+        enabled: mapping?.enabled !== false,
+        reasoning: typeof mapping?.reasoning === 'string' ? mapping.reasoning : '',
+      }
+      const serviceTier = normalizeCustomServiceTier(mapping?.serviceTier)
+      if (serviceTier) draft.serviceTier = serviceTier
+      return draft
+    })
     .filter(mapping => mapping.alias && mapping.target)
 
   for (const model of models) {
@@ -532,6 +587,7 @@ function draftOf(provider: CustomProviderRecord | null): { models: DraftModel[];
     if (!legacy) continue
     model.enabled = model.enabled && legacy.enabled
     model.reasoning = legacy.reasoning || model.reasoning
+    if (legacy.serviceTier) model.serviceTier = legacy.serviceTier
   }
   const cleaned = mappings.filter(mapping =>
     !models.some(model => exact(mapping.alias, model.id) && same(mapping.target, model.id)))
@@ -575,18 +631,25 @@ export function buildView(id: string): { models: ManageModel[]; mappings: Manage
       provider: id,
       providerLabel: name,
       source: '',
-      kind: effectiveProtocol === 'images'
+      kind: effectiveProtocol === 'images' || effectiveProtocol === 'images_edits'
         ? 'image'
         : effectiveProtocol === 'embeddings'
           ? 'embedding'
           : effectiveProtocol === 'rerank'
             ? 'rerank'
-            : (effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone')
-              ? 'decision'
-              : (typeof raw?.kind === 'string' ? raw.kind : undefined),
-      output_modalities: effectiveProtocol === 'images' ? ['image'] : undefined,
+            : (effectiveProtocol === 'tts' || effectiveProtocol === 'gemini_tts')
+              ? 'speech'
+              : effectiveProtocol === 'transcription'
+                ? 'transcription'
+                : (effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone')
+                  ? 'decision'
+                  : (typeof raw?.kind === 'string' ? raw.kind : undefined),
+      output_modalities: effectiveProtocol === 'images' || effectiveProtocol === 'images_edits'
+        ? ['image']
+        : undefined,
+      // images_edits 只改图：标成可生图会让模型列表与生图入口都以为它能出图。
       supports_image_generation: effectiveProtocol === 'images',
-      supports_image_editing: effectiveProtocol === 'images',
+      supports_image_editing: effectiveProtocol === 'images' || effectiveProtocol === 'images_edits',
       supports_embeddings: effectiveProtocol === 'embeddings',
       supports_rerank: effectiveProtocol === 'rerank',
       supports_decisions: effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone',
@@ -617,6 +680,7 @@ export function buildView(id: string): { models: ManageModel[]; mappings: Manage
       provider: id,
       enabled: model.enabled,
       reasoning: model.reasoning,
+      serviceTier: model.serviceTier || '',
       isDefault: true,
       dangling: false,
       carried: true,
@@ -630,6 +694,7 @@ export function buildView(id: string): { models: ManageModel[]; mappings: Manage
       provider: id,
       enabled: mapping.enabled,
       reasoning: mapping.reasoning,
+      serviceTier: mapping.serviceTier || '',
       isDefault: false,
       // 目标不在清单里 = 这条映射挂不到任何一行（表格底部的「未挂载」分组）。
       // 自定义家不该出现这种条目（移除模型会连带删映射），但手改过的数据文件或早期
@@ -686,7 +751,13 @@ async function submitNow<T>(id: string, mutate: (draft: ReturnType<typeof draftO
  * `patch` 里没给的字段保持现值（与后端「三态」协议同一取向：不带 = 不改）。
  */
 export async function setBinding(id: string, alias: string, target: string, patch: BindingPatch = {}): Promise<void> {
-  const { enabled, reasoning, create } = patch
+  const { enabled, reasoning, serviceTier, create } = patch
+  const applyTier = (entry: { serviceTier?: CustomServiceTier }, raw: string | undefined) => {
+    if (raw === undefined) return
+    const normalized = normalizeCustomServiceTier(raw)
+    if (normalized) entry.serviceTier = normalized
+    else delete entry.serviceTier
+  }
   await submit(id, draft => {
     const targetModel = draft.models.find(item => same(item.id, target))
     const canonicalTarget = targetModel ? targetModel.id : target
@@ -703,12 +774,14 @@ export async function setBinding(id: string, alias: string, target: string, patc
       if (enabled === true) disableOtherModelBindings(draft.models, draft.mappings, alias, canonicalTarget)
       if (enabled !== undefined) targetModel.enabled = enabled
       if (reasoning !== undefined) targetModel.reasoning = String(reasoning ?? '')
+      applyTier(targetModel, serviceTier)
       return null
     }
     if (existing) {
       if (enabled === true) disableOtherModelBindings(draft.models, draft.mappings, alias, canonicalTarget)
       if (enabled !== undefined) existing.enabled = enabled
       if (reasoning !== undefined) existing.reasoning = String(reasoning ?? '')
+      applyTier(existing, serviceTier)
       return null
     }
     if (enabled === false) throw new Error(t('映射「{alias} → {target}」不存在', { alias, target }))
@@ -719,7 +792,9 @@ export async function setBinding(id: string, alias: string, target: string, patc
       throw new Error(t('模型 ID「{id}」在该提供商已有启用绑定，请先关闭它再添加', { id: alias }))
     }
     disableOtherModelBindings(draft.models, draft.mappings, alias, canonicalTarget)
-    draft.mappings.push({ alias, target: canonicalTarget, enabled: enabled ?? true, reasoning: String(reasoning ?? '') })
+    const created: DraftMapping = { alias, target: canonicalTarget, enabled: enabled ?? true, reasoning: String(reasoning ?? '') }
+    applyTier(created, serviceTier)
+    draft.mappings.push(created)
     return null
   })
 }

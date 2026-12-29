@@ -11,10 +11,13 @@ description: Agent2API（workbuddy）仓库的协作与发版规范 —— 分�
 
 下列两件事**必须由人先审过、明确点头**，代理才能继续；可以准备草稿、可以列依据，不能自己拍板往下走：
 
-1. **发版**：进入发版流程（改版本号、建发布提交、推 main / beta、打 tag、挂 Release）之前，先把版本号与「这次要发什么」讲清楚，等用户确认。**未经确认不得推任何分支或 tag** —— tag 一旦推出去就会触发构建、产出公开的安装包与镜像，收不回来。
+1. **发版**：进入发版流程（改版本号、建发布提交、推 `main`、打 tag、挂 Release）之前，先把版本号与「这次要发什么」讲清楚，等用户确认。**未经确认不得擅自打 tag 或发起发版** —— tag 一旦推出去就会触发构建、产出公开的安装包与镜像，收不回来。
 2. **更新日志**：写好的日志（发布提交的提交信息，同时也是 GitHub Release 正文）必须先给用户逐条过目。用户要求改措辞、增删条目、调整分类前缀时，按反馈改完要**再确认一次**，不能因为「改得不多」就直接提交。
 
-一次发版里两条同时适用：既要有版本号的确认，也要有日志的确认；用户说「继续」之后才动手。**若本次同时涉及主程序与多个独立单包 WASM 插件联动发版**，不必逐个包反复打断询问：先把「主程序目标版本号 + 有改动需要发布的单包插件清单及各自版本号」连同各自的更新日志草稿合并整理成一张总览表交由用户一次性过目；有修改则改后合并再确认，全部拍板后再按仓库依赖顺序推进。
+一次发版里两条同时适用：既要有版本号的确认，也要有日志的确认；用户说「继续」之后才动手。**若本次同时涉及主程序与多个独立单包 WASM 插件联动发版**，不必逐个包反复打断询问：先把「主程序目标版本号 + 有改动需要发布的单包插件清单及各自版本号」连同各自的更新日志草稿合并整理成一张总览表交由用户一次性过目；有修改则改后合并再确认，全部拍板后再按**先主程序、后插件**的严格顺序推进：
+
+- **强制顺序（主程序先行、插件在后）**：只要本轮有插件依赖新版主程序的新宿主能力、协议字段或客户端行为变更，**严禁在主程序上线前提前推送插件 tag**；必须等主程序完成全平台构建、Release 公开且 CDN `updates/releases.json` 刷出新版本之后，再推送插件 tag（插件单包通常 3～5 分钟即可上线，用户升级主程序后可无缝更新插件，避免老版本客户端出现「看见插件更新却装不了」的空窗期）。仅老版本主程序完全兼容的独立修复插件可不依赖主程序单独发版。
+- **发版前先在 `main` 消化 CI 门禁**：日常改动先推 `main` 并确认 `frontend-artifacts` 与 `rust-tests` 全绿，再改版本号打 tag —— 避免把首次三端排错拖进正式发版窗口。`build.yml` 门禁支持**安全复用祖先提交的通过结果**：当 `main` 发版提交距离最近一次在 `main` 通过测试的祖先提交之间只改了版本号、文档或非 Rust/前端代码时，自动跳过重复等待直接放行。
 
 ### 发版全程持续盯守（必须跟到完全结束）
 
@@ -73,18 +76,15 @@ git push origin vX.Y.Z
 
 **说明**：客户端桌面端与插件更新优先读取 `cdn.agent2api.dev/agent2api/feeds/...`（并兜底 `agent2api.dev/api/...`），安装包与插件包下载仅放行 `agent2api.dev` 与 `cdn.agent2api.dev` 域名；只要构建仓库把签名后的元数据推上官网后台并刷出 CDN feed，已发布的旧版本无需重新发版即可拉到新产物（`Agent2plugin/Agent2plugin` 的旧格式 `app.json` / `index.json` 已停止使用）。
 
-## 1. 分支落脚点：日常只碰 beta，发版才动 main
+## 1. 分支落脚点：单主干 `main`（`beta` 分支已停用）
 
 | 分支 | 角色 | 什么时候动它 |
 |---|---|---|
-| `beta` | 集成分支（默认落脚点） | 日常修改、合并 PR、解冲突 —— 一律先到这里 |
-| `main` | 发版分支 | 只在构建发版时：切 main、把 beta 合进来、打 tag |
+| `main` | 唯一主干分支（默认落脚点） | 日常开发、合并 PR、解冲突、发 beta 预发布版与正式发版 —— 一律直接在 `main` 上进行 |
 
-- **合并 PR 时 base 选 `beta`**，不要选 `main`。合进 `main` 等于把还没发布的改动提前塞进发版分支；之后还得反过来把 main 合回 beta，平白多一次合并提交、多一次冲突机会。已经把 PR 开成 base=main 的，先在 PR 页面把 base 改成 `beta` 再合。
-- **本地改动也提交到 `beta`**（写代码、改文档、解冲突都算），推 `origin/beta`；合并结果的核对、构建自检都在 beta 上做完。
-- **只有正式发版才切 `main`**：`git switch main` → 把 beta 合进来 → 写发布提交、推 main、打 tag；tag 必须落在 `main` 上。发完版 beta 再把 main 合回来，两边保持一致。
-- **不要自作主张选落脚分支**：用户没说要发版，就不要往 `main` 提交 / 推送，也不要把 PR 的 base 改成 `main`。
-- beta 版（预发布）是唯一例外：不切 `main`，tag 直接落在 `beta` 分支自己身上（见第 6 节）。
+- **合并 PR 时 base 统一选 `main`**：`beta` 分支已全面停用，不再维护双分支同步。
+- **日常本地改动也直接提交到 `main`**（写代码、改文档、解冲突都算），推 `origin/main`；推送 `main` 本身只触发常规 CI 校验，**不会触发发版构建**（只有推送版本 tag 才会触发构建与发版）。
+- **正式版与 beta 预发布版均从 `main` 打 tag**：正式版打 `vX.Y.Z`，预发布测试版打 `vX.Y.Z-beta.N`，由 tag 的 semver 预发布后缀区分正式与预发布通道。
 
 ## 2. 合并 PR：保留贡献者署名
 
@@ -141,9 +141,8 @@ GitHub 的归属规则只有一条：**提交头里的 author 邮箱出现在某
 git status --short
 node scripts/prepare-release.mjs
 
-# 2. 切到 main 并把 beta 合进来
+# 2. 确保在最新 main 分支上
 git switch main && git pull
-git merge beta
 
 # 3. 同步改完 6+2 处版本号、刷新 Cargo.lock 并重编手机端前端产物（写入 __APP_VERSION__ 与 sw.js 缓存哈希）
 #    手动改也可，推荐一步完成：
@@ -211,14 +210,23 @@ gh run watch <run-id> --repo Agent2Builder/agent2api-releases --exit-status
 
 - **发布到构建仓库并同步官网 / CDN**：按那次构建 run 取产物，用 `.github/scripts/collect-assets.sh` 清点（自 `3.5.0-beta.8` 起支持 **14 份**〔含 `_universal.dmg`〕或 **15 份**〔macOS 拆为 `_aarch64.dmg` 与 `_x64.dmg`〕：桌面端 4/5 份 + 服务端 `agent2api-server-*` 6 份〔包 + `.sha256`〕+ 手机端 `Agent2API-<版本>.apk` / `Agent2API-<版本>.ipa` 及各自 `.sha256` 共 4 份；`3.5.0-beta.8` 之前旧版继续兼容 10 / 11 份），先建草稿 Release、**逐个**上传、全齐才公开；beta 自动标预发布。随后使用 `RELEASE_PUBLISH_SECRET` 向官网后台（`oyl.agent2api.dev/api/ci/releases`）签名上报，生成 R2 与 CDN 的 `updates/app.json`、`updates/releases.json`。**客户端优先读 CDN feed，兜底读官网 API 与构建仓库 Release。**
 - **镜像到源码仓库**：同一份附件与逐字相同的正文，用 `SOURCE_RELEASE_TOKEN` 建 / 改 `aimod-cc/Agent2API` 的 Release。缺这个 token 或网络失败时这一步明确失败，本仓库已发布的 Release 保留、用户更新不受影响。
-- **为什么发布与构建分成两个工作流**：发布出错只需要重跑 `publish-installers.yml`（几十秒、不重新编译），不会被迫把七个平台再建一遍 —— tag 是发版动作、频率不可控，重跑构建最坏会被判成 Actions 滥用。重跑用 `only` 挑步骤，按 run 号补发就传 `run_id`：
+- **为什么发布与构建分成两个工作流**：发布出错只需要重跑 `publish-installers.yml`（几十秒、不重新编译），不会被迫把七个平台再建一遍 —— tag 是发版动作、频率不可控，重跑构建最坏会被判成 Actions 滥用。重跑用 `only` 挑步骤，按 run 号补发就传 `run_id`；**若 7 个平台中只有个别平台失败（如 macOS 签名脚本或单个 Linux 服务端包报错）**，也无需全量重跑 7 个平台，可按需只补跑失败平台，再用 `overlay_run_ids` 将补跑结果拼入原始构建一起发布（`collect-assets.sh` 会统一校验全部 14 份附件版本一致与 sha256 完整）：
 
   ```bash
   # 补发 / 重跑（不填 run_id 时用触发本工作流的那次构建）
   gh workflow run publish-installers.yml --repo Agent2Builder/agent2api-releases -f run_id=<run-id>
   # 只重做镜像那一步
   gh workflow run publish-installers.yml --repo Agent2Builder/agent2api-releases -f run_id=<run-id> -f only=mirror
+  # 单平台补跑（targets 可逗号组合：macos / macos-bundle / windows / linux-desktop / linux-server / windows-server / android / ios）
+  gh workflow run release.yml --repo Agent2Builder/agent2api-releases -f ref=vX.Y.Z -f targets=macos
+  # 仅 macOS 最后一步打包/签名失败时，直接复用原构建已编好的双架构二进制（约 2 分钟完成）
+  gh workflow run release.yml --repo Agent2Builder/agent2api-releases -f ref=vX.Y.Z -f targets=macos-bundle -f macos_bins_run_id=<原-run-id>
+  # 将补跑成功的单平台产物叠加到原构建一起发布（支持多个补跑编号用逗号分隔）
+  gh workflow run publish-installers.yml --repo Agent2Builder/agent2api-releases -f run_id=<原-run-id> -f overlay_run_ids=<补跑-run-id>
   ```
+
+- **本机快速自测打包**：本地仅验证安装或运行时可使用 `npm run tauri:build:fast`（走 `release-fast` 增量档位，显著快于正式全优化构建）；正式发版仍由构建仓库使用默认 `release` 档位产出。
+- **容器构建上下文预检**：改动 `Dockerfile`、`.dockerignore` 或 `desktop-tauri/src-tauri/` 顶层目录结构时，运行 `npm run check:docker-context`（CI 已自动执行）可在 1 秒内发现被 `.dockerignore` 误排的 `COPY` 路径。
 
 - **自动发布只认 `repository_dispatch` 触发的构建**（也就是 tag 发版）。手动触发的构建不会自动发布，免得把分支快照发出去；要发就手动传 `run_id`。
 - 上传是**同名覆盖**（逐个 `--clobber`）：gh 批量上传遇到「附件已存在」会报 HTTP 422 并中断整批，症状是 Release 建好了附件少一半（2026-10-17 实测）。所以重跑天然幂等，只补缺的那几个。
@@ -274,11 +282,11 @@ bash scripts/release.sh vX.Y.Z
 
 应用里有「设置 → 软件更新 → 更新设置 → **加入 beta 版**」开关：**打开的人才收到 beta 更新，没打开的人只看正式发布。**
 
-beta 版不是另一条流水线，而是第 5 节流程的一个变体 —— 唯一结构差别是「**从 `beta` 分支打带预发布后缀的 tag**」，提交、tag、Release、验收逐字照旧。第 0 节的两条红线同样适用。
+beta 版不是另一条流水线，而是第 5 节流程的一个变体 —— 唯一结构差别是「**在 `main` 分支上打带预发布后缀的 tag**」，提交、tag、Release、验收逐字照旧。第 0 节的两条红线同样适用。
 
 ```bash
-# 1. 在 beta 分支上动手（beta 版不碰 main）
-git switch beta && git pull
+# 1. 确保在干净的最新 main 分支上
+git switch main && git pull
 git status --short          # 必须为空
 
 # 2. 六处版本号与 desktop-tauri/mobile/package-lock.json 两处一起改成「与 tag 逐字一致」的形态：
@@ -286,11 +294,11 @@ git status --short          # 必须为空
 cargo check                 # 顺带刷新 Cargo.lock
 npm run mobile:build        # 同步 ui/m/mobile.js (__APP_VERSION__) 与 ui/sw.js 哈希
 
-# 3. 提交并推 beta 分支（提交信息 = 这次的 beta 更新日志，格式同第 5 节）
+# 3. 提交并推 main 分支（提交信息 = 这次的 beta 更新日志，格式同第 5 节）
 git commit -am "…beta 版日志…"
-git push origin beta
+git push origin main
 
-# 4. 打 tag 并推：tag 落在 beta 分支的提交上
+# 4. 打 tag 并推：tag 落在 main 分支的发布提交上
 git tag v3.1.0-beta.1
 git push origin v3.1.0-beta.1
 
@@ -303,11 +311,10 @@ gh run list --repo Agent2Builder/agent2api-releases --limit 4
 
 验收重点四条：Release 显示 **Prerelease**、构建仓库桌面端 / 服务端 / 手机端附件齐全（并同步到源码仓库与官网 / CDN `updates/releases.json` 预发布通道）、Docker Hub 上 `:latest` 的 Pushed 时间**没有**跟着变、已发布的 APK / IPA 与手机网页 `APP_VERSION`（`desktop-tauri/ui/m/mobile.js` 与 `ui/sw.js`）一致且能装能连、官网下载页与手机端更新检查可用（完整清单见第 7 节）。
 
-**三处不能错**，每处错了都有明确症状：
+**两处不能错**，每处错了都有明确症状：
 
 1. **六处版本号漏了后缀**（写成 `3.1.0`）：比较是按 semver 做的，运行版本 `3.1.0` 对线上 tag `3.1.0-beta.1` 会判成「当前比线上新」，**beta 用户永远收不到更新**。六个文件都接受带后缀的版本号（Cargo / npm / tauri.conf.json 都认），照 tag 抄即可。APK 的 `versionCode` 由 semver 前三段折算、不带后缀（见 `android/variables.gradle`），beta 与同号正式版取同一个值，不构成冲突。
 2. **Release 漏标 pre-release**：标记就是开关的分界线，正式通道排除预发布。自动发布根据 semver 预发布后缀判定；应急脚本也会设置。若已有公开版本的标记不一致，自动流程明确失败，不擅自改写。
-3. **tag 打在 `main` 上**：beta 是集成分支，beta 版要的是它的快照。打在 `main` 上要么不含 beta 分支的新改动（白测一场），要么等于把还没发布的改动提前推进 `main`。
 
 构建仓库 `.github/workflows/docker.yml` 发布 beta 时同时产出完整版本标签（如 `3.3.0-beta.3`）与滚动 `:beta`，**不移动 `:latest`**。Docker 用户用 `aimodcc/agent2api:beta` 跟随 beta，或用完整版本号固定版本；手动 dev 构建不会移动 `:beta`。
 
@@ -325,13 +332,13 @@ gh run list --repo Agent2Builder/agent2api-releases --limit 4
    - 运行 `node scripts/release-plugins.mjs`（或 `npm run release:plugins`）一次巡检 `plugin/Agent2Providers`、`plugin/Agent2WebProviders`、`plugin/Agent2TaskPlugins` 与 `plugin/Agent2LocalCollectors`：对比每个子包自上次发版 tag 以来的源码改动、共享模块依赖（`wasm/sdk`、`sdk`、`*-common`、`#[path = "..."]` 跨目录引用）以及是否声明了最新主程序才支持的新宿主能力。
    - **只发有改动的包**：不要对未改动插件顺手打新包；多插件同轮发版时，每个单包提交与 `git tag` 各自写**只属于本插件**的「核心更新 / 其他更新」日志，不把无关插件内容混入。
    - **先后依赖顺序（联动必看）**：
-     - 若本次网页插件用到 `Agent2Providers/wasm/sdk` 的新改动，**必须先提交并推送 `Agent2Providers` 的 `beta` 分支**，再推 `Agent2WebProviders` 的单包 tag（网页单包工作流默认按 `sdk_ref=beta` 检出上游 SDK）。
-     - 若某插件 `wasm.json` 依赖本次主程序新增宿主能力（如宿主机计算或新登录能力），需确认配套主程序版本同步发布，并在更新日志及用户提示中注明所需主程序版本下限。
+     - 若某插件 `wasm.json` 依赖本次主程序新增宿主能力（如宿主机计算、声明式抓登录或声明式本机凭据读取），**必须先完成主程序发版并确认 CDN `updates/releases.json` 已上线新版**，再推插件标签（避免老版本客户端提前看到不兼容更新）；同时在更新日志及用户提示中注明所需主程序版本下限。
+     - 若本次网页插件用到 `Agent2Providers/wasm/sdk` 的新改动，**必须先提交并推送 `Agent2Providers` 的 `main` 分支**，再推 `Agent2WebProviders` 的单包 tag（网页单包工作流默认按 `sdk_ref=main` 检出上游 SDK）。
 
 1. **单提供商 WASM 发版（`Agent2Providers` 与 `Agent2WebProviders` 均适用）**
    - 用 `node scripts/release-plugins.mjs bump <id>=<目标版本|next-beta|patch> ...` 同步递增目标插件 `wasm/<id>/pack.json` 与 `wasm/<id>/Cargo.toml` 版本号（beta 测试包保留 `-beta.<n>` 后缀）；脚本会自动先跑不带 `--locked` 的 `cargo check --workspace --target wasm32-unknown-unknown` 刷新 `wasm/Cargo.lock`，再跑带 `--locked` 的检查对齐 CI。
    - 逐个插件提交发布日志（`## 核心更新` / `## 其他更新`）并打轻量/附注标签 `wasm-<id>-v<version>`：触发各自 `.github/workflows/wasm-build.yml` 派发到构建仓库 `wasm-release.yml`；构建仓库核对 `provider_category`、编译 `wasm32-unknown-unknown`、打包并附加 `ed25519` 官方签名，建 Release `wasm-<id>-v<version>`，再通过 `PLUGIN_PUBLISH_SECRET` 上报 `oyl.agent2api.dev/api/ci/plugins` 刷新 `plugins/catalog.json` / `community/*.json`。
-   - **⚠️ 推送 tag 每批不得超过 3 个**：GitHub 同一次 `git push` 超过 3 个 tag 时会跳过 `on: push: tags:` 自动触发。多包发版请拆批推送，或用 `node scripts/release-plugins.mjs push-tags --yes` 自动按「先推分支、再每批最多 3 个 tag」顺序推送；若仍需手动补派发，可在对应源仓库运行 `gh workflow run wasm-build.yml -f provider=<id> -f version=<ver>`（注：手动触发要求 `wasm-build.yml` 已存在于该仓库的默认分支上 —— 目前 `Agent2Providers` 默认分支为 `main`、`Agent2WebProviders` 默认分支为 `beta`）。
+   - **⚠️ 推送 tag 每批不得超过 3 个**：GitHub 同一次 `git push` 超过 3 个 tag 时会跳过 `on: push: tags:` 自动触发。多包发版请拆批推送，或用 `node scripts/release-plugins.mjs push-tags --yes` 自动按「先推分支、再每批最多 3 个 tag」顺序推送；若仍需手动补派发，可在对应源仓库运行 `gh workflow run wasm-build.yml -f provider=<id> -f version=<ver>`（四个插件仓库默认分支已统一为 `main`）。
 
 2. **全量 / 批量 WASM 发版（`Agent2Providers` / `Agent2WebProviders`）**
    - 更新根目录 `pack.json`、`wasm/Cargo.toml`（及各自待发布子包）版本号并刷新 `wasm/Cargo.lock`；
@@ -365,7 +372,7 @@ gh run list --repo Agent2Builder/agent2api-releases --limit 4
 | 仓库 | 归属账号 / `gh auth token --user` | 常见动作 |
 |---|---|---|
 | `aimod-cc/Agent2API` | `aimod-cc` | 推主程序分支 / tag、查看源码仓库 CI、查看镜像 Release |
-| `ProvidersPlugin/Agent2Providers`、`Agent2WebProviders`、`Agent2TaskPlugins`、`Agent2LocalCollectors` | `aimodcc` | 推插件 `beta` / `main` / tag、手动触发单包构建工作流 |
+| `ProvidersPlugin/Agent2Providers`、`Agent2WebProviders`、`Agent2TaskPlugins`、`Agent2LocalCollectors` | `aimodcc` | 推插件 `main` / tag、手动触发单包构建工作流 |
 | `Agent2Builder/agent2api-releases`、`Agent2Builder/agent2api-providers-releases` | `Agent2Builder` | 查看构建 run、检查双边产物 Release、补跑 `publish-installers.yml` |
 
 推送插件标签或核对 CDN 目录时，直接使用 `node scripts/release-plugins.mjs push-tags --yes` / `verify` 会自动绑定对应账号凭据与 GitHub 代理。

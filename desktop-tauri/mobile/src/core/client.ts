@@ -1,4 +1,5 @@
 import {
+  activeEntryPath,
   activeServerId,
   apiBase,
   clearServerAuth,
@@ -94,6 +95,8 @@ export function setAuthLostHandler(handler: ((mode: 'login' | 'key') => void) | 
 
 function buildHeaders(extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { Accept: 'application/json', ...extra }
+  const entryPath = activeEntryPath()
+  if (entryPath) headers['x-panel-entry'] = entryPath
   const apiKey = readApiKey()
   if (apiKey) headers['x-api-key'] = apiKey
   const auth = readPanelAuth()
@@ -167,6 +170,7 @@ export type RequestInitLite = {
   body?: unknown
   quiet?: boolean
   noAuthReplay?: boolean
+  suppressNetworkError?: boolean
   signal?: AbortSignal
   apiKey?: string
 }
@@ -222,7 +226,7 @@ async function requestApi<T>(
       throw error
     }
     const netMsg = `无法连接网关：${error instanceof Error ? error.message : String(error)}`
-    markNetworkFailure(netMsg, identity)
+    if (!init.suppressNetworkError) markNetworkFailure(netMsg, identity)
     throw new ApiError(netMsg, 0)
   }
 
@@ -230,13 +234,22 @@ async function requestApi<T>(
   requireCurrentServer(identity)
   if (isGatewayProxyError(response.status, text)) {
     const proxyMsg = `网关服务暂不可用（HTTP ${response.status}）`
-    markNetworkFailure(proxyMsg, identity)
+    if (!init.suppressNetworkError) markNetworkFailure(proxyMsg, identity)
     throw new ApiError(proxyMsg, response.status)
   }
   let payload: unknown = null
   try {
     payload = text ? JSON.parse(text) : null
   } catch {
+    if (response.status === 404 && path.startsWith('/api/panel/')) {
+      const hasEntry = Boolean(activeEntryPath())
+      throw new ApiError(
+        hasEntry
+          ? '管理入口返回 404，请核对服务器的安全入口路径是否正确（区分大小写）'
+          : '管理入口返回 404；若服务器已启用登录安全入口，请在服务器设置中填写安全入口路径',
+        404,
+      )
+    }
     throw new ApiError(text.trim() || `网关返回了空响应（HTTP ${response.status}）`, response.status)
   }
   markNetworkSuccess(identity)
@@ -340,9 +353,12 @@ export async function probe(base: string): Promise<{ ok: boolean; version?: stri
 
 export async function panelStatus(): Promise<PanelStatus> {
   const identity = serverIdentity()
+  const entryPath = activeEntryPath()
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (entryPath) headers['x-panel-entry'] = entryPath
   let response: Response
   try {
-    response = await fetch(url('/api/panel/status'), { headers: { Accept: 'application/json' } })
+    response = await fetch(url('/api/panel/status'), { headers })
   } catch (error) {
     markNetworkFailure(error instanceof Error ? error.message : String(error), identity)
     throw error
@@ -351,6 +367,14 @@ export async function panelStatus(): Promise<PanelStatus> {
   if (isGatewayProxyError(response.status, text)) {
     markNetworkFailure(`HTTP ${response.status}`, identity)
     throw new ApiError(`网关服务暂不可用（HTTP ${response.status}）`, response.status)
+  }
+  if (response.status === 404) {
+    throw new ApiError(
+      entryPath
+        ? '管理入口返回 404，请核对服务器的安全入口路径是否正确（区分大小写）'
+        : '管理入口返回 404；若服务器已启用登录安全入口，请在服务器设置中填写安全入口路径',
+      404,
+    )
   }
   let payload: { data?: PanelStatus } | null = null
   try {
