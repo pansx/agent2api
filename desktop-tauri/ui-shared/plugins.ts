@@ -16,6 +16,12 @@ export type PackInstallSource =
   | { kind: 'github_repo'; repository: string }
   | { kind: 'local' }
 
+export type PluginFundingLink = {
+  url: string
+  label: string
+  platform?: string
+}
+
 export type PackSummary = {
   id: string
   name: string
@@ -33,6 +39,7 @@ export type PackSummary = {
   entryPresent: boolean
   protocol: number
   homepage?: string | null
+  funding?: PluginFundingLink[]
   icon?: string | null
   source?: PackInstallSource
   wasmOrigins?: string[]
@@ -72,6 +79,8 @@ export type StorePlugin = {
   reason?: string | null
   platforms: ReleasePlatform[]
   homepage?: string | null
+  funding?: PluginFundingLink[]
+  fundingHidden?: boolean
   icon?: string | null
   downloads?: number | null
   stars?: number | null
@@ -265,7 +274,7 @@ export type ScriptProviderOption = {
 }
 
 export type ScriptCatalogInfo = {
-  publisher?: import('./plugins-filters').ScriptPublisher
+  publisher?: import('./plugins-filters').ScriptPublisher | 'recommended'
   magpieOfficial?: boolean
   magpieRecommended?: boolean
   summary?: Record<string, string> | null
@@ -412,7 +421,7 @@ export type ProviderStoreCounts = {
   agent2apiCommunity: number
   magpieTotal: number
   magpieOfficial: number
-  magpieRecommended: number
+  magpieRecommended?: number
   magpieCommunity: number
   customTotal: number
 }
